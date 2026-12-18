@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from .adaptive import Recent
 from .cpu import Share
 from .kernels import ptr
-from .weights import EXPERT
+from .weights import EXPERT, STRIDE
 
 
 @dataclass
@@ -24,10 +24,12 @@ class Experts:
     def __init__(self, files, kernels, pool, copy_stream):
         self.k = kernels
         self.files = files
-        self.stage = self.k.host.clef_stage
-        self.tile, self.slots = 8, 20
+        self.q4 = files.q4
+        self.stage = self.k.host.clef_stage4 if self.q4 else self.k.host.clef_stage
+        self.tile, self.slots = 8, 68 if self.q4 else 20
+        width, dtype = (STRIDE, torch.uint8) if self.q4 else (EXPERT, torch.bfloat16)
         self.indices = np.full((40, 256), -1, dtype=np.int32)
-        self.cache = torch.empty((40, self.slots, EXPERT), device="cuda", dtype=torch.bfloat16)
+        self.cache = torch.empty((40, self.slots, width), device="cuda", dtype=dtype)
         self.recent = None
         self.route_host = torch.empty((4096, 8), dtype=torch.int32, pin_memory=True)
         self.routed = torch.cuda.Event()
@@ -35,9 +37,7 @@ class Experts:
         self.plan = np.empty((256, 4), dtype=np.int32)
         self.copy = copy_stream
         torch.cuda.synchronize()
-        self.host = [
-            torch.empty((self.tile, EXPERT), pin_memory=True, dtype=torch.bfloat16) for _ in range(2)
-        ]
+        self.host = [torch.empty((self.tile, width), pin_memory=True, dtype=dtype) for _ in range(2)]
         self.dev = [torch.empty_like(t, device="cuda") for t in self.host]
         self.maps = torch.empty(4096 * 8 * self.tile + 256 * 8, dtype=torch.int32, pin_memory=True)
         self.filled = [torch.cuda.Event() for _ in range(2)]
@@ -56,7 +56,9 @@ class Experts:
             unused = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
             if free + unused >= 2048 * 2**20:
                 try:
-                    self.recent = Recent(5)
+                    self.recent = Recent(
+                        16 if self.q4 else 5, width=self.cache.shape[-1], dtype=self.cache.dtype
+                    )
                 except torch.cuda.OutOfMemoryError:
                     # Optional only. Base slots, arithmetic and order stay fixed.
                     self.recent = None
@@ -86,7 +88,7 @@ class Experts:
                 self.stage(
                     len(selected), ct.c_void_p(selected.ctypes.data), ptr(a), ptr(b), ptr(host), threads
                 )
-            stride = EXPERT * host.element_size()
+            stride = host.stride(0) * host.element_size()
             self.uploaded += len(selected) * stride
             self.k.checked(
                 "assemble",
@@ -190,7 +192,8 @@ class Experts:
                 # A few incidental hits need not strand an otherwise cheap
                 # tile on the GPU. Never skip a write to either cache.
                 if (
-                    rows
+                    not self.q4
+                    and rows
                     and 4 * hits <= len(ids)
                     and i not in promotions
                     and (not prime or start >= self.slots)
@@ -222,6 +225,12 @@ class Experts:
         def apply(i, data, slot=None, index=None):
             pos = positions[i]
             size, rows = pos.shape[0], sizes[i]
+            if self.q4:
+                # One tile on the compute stream, after transfer / cache assembly.
+                # Both the short and long paths see the same rounded BF16 rows.
+                unpacked = torch.empty((size, EXPERT), dtype=torch.bfloat16, device="cuda")
+                self.k("unpack4", size, data, index, unpacked)
+                data, index = unpacked, None
             if rows:
                 gu = torch.empty((size, rows, 1024), device="cuda", dtype=torch.bfloat16)
                 self.k.small(data, index, pos, x, gu, False, rows)

@@ -93,7 +93,7 @@ def run(args):
     from .runtime import classifier
 
     def factory():
-        return classifier(args.source, trust=args.trust_model_code, warm=args.warm)
+        return classifier(args.source, trust=args.trust_model_code, warm=args.warm, format=args.format)
 
     if args.command == "serve":
         from .http import serve as http_serve
@@ -121,7 +121,8 @@ def main(argv=None):
     server.add_argument("--port", type=int, default=8000, help="loopback port (0 for an assigned port)")
     pack = commands.add_parser("pack-q4", help="convert the pinned BF16 release locally", allow_abbrev=False)
     pack.add_argument("--output", type=Path, required=True, help="new directory outside the source")
-    check.add_argument("--format", choices=("bf16", "q4"), default="bf16")
+    for command in (check, decide, server):
+        command.add_argument("--format", choices=("bf16", "q4"), default="bf16")
     for command in (check, decide, server, pack):
         command.add_argument("--source", type=Path, required=True)
         command.add_argument(

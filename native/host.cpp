@@ -32,6 +32,21 @@ extern "C" void clef_stage(int n, const int32_t* ids, const char* a, const char*
     }
 }
 
+// Q4 rows contain 1,572,864 packed bytes followed by 98,304 half scales.
+extern "C" void clef_stage4(int n, const int32_t* ids, const char* a, const char*,
+                            char* dst, int threads) {
+    constexpr int unit = 65536, tiles = 27;
+    #pragma omp parallel num_threads(threads)
+    {
+        #pragma omp for schedule(static)
+        for (int i = 0; i < n * tiles; ++i) {
+            const int offset = ids[i / tiles] * tiles + i % tiles;
+            copy_row(dst + i * unit, a + offset * unit, unit);
+        }
+        _mm_sfence();
+    }
+}
+
 // The BF16 n-gram table contains 128 shards of 1,250,028 rows. Fetch just the
 // 16 rows of each token, reusing the page cache across requests.
 extern "C" void clef_gather(int n, const uint32_t* rows, const char* const* base, char* dest) {

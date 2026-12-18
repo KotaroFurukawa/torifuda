@@ -11,9 +11,9 @@ from .weights import EXPERT
 
 
 class Recent:
-    def __init__(self, slots, layers=40):
+    def __init__(self, slots, layers=40, *, width=EXPERT, dtype=torch.bfloat16):
         self.slots = slots
-        self.data = torch.empty((layers, slots, EXPERT), dtype=torch.bfloat16, device="cuda")
+        self.data = torch.empty((layers, slots, width), dtype=dtype, device="cuda")
         self.residents = np.full((layers, slots), -1, dtype=np.int32)
         self.score = np.zeros((layers, 256), dtype=np.float32)
 

@@ -55,7 +55,7 @@ class LifecycleTests(unittest.TestCase):
             return obj
 
         class Files:
-            def __init__(self, root):
+            def __init__(self, root, format):
                 self.dense = track(Resource())
                 test.step("files")
 
@@ -125,7 +125,7 @@ class LifecycleTests(unittest.TestCase):
                 runtime,
                 check_cpu=lambda: None,
                 check_gpu=lambda _: None,
-                authorize=lambda *_: self.root,
+                authorize=lambda *_, **kw: self.root,
                 load_schema=lambda _: SimpleNamespace(JointSchemaHead=Head),
                 load_file=read_head,
                 ModelFiles=Files,

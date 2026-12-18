@@ -30,7 +30,7 @@ set(engine_root "${STRATA_SOURCE}/engine")
 include(${engine_root}/cmake/strata_geometry.cmake)
 include(${engine_root}/src/q4lite/q4_mixer_sources.cmake)
 set(q4 ${engine_root}/src/q4lite)
-add_library(torifuda SHARED identity.cpp bridge.cu short.cu ${Q4_MIXER_KERNELS}
+add_library(torifuda SHARED identity.cpp bridge.cu short.cu unpack.cu ${Q4_MIXER_KERNELS}
     ${q4}/q4_ple.cpp ${q4}/q4_glue.cu ${q4}/q4_qsa_bw.cu
     ${q4}/q4_sealkv_bw.cu ${q4}/q4_qsa_tc_bw.cu
     ${engine_root}/src/ling32/ling32_kernels.cu

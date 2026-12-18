@@ -2,7 +2,7 @@
 
 import ctypes as ct
 
-API = 1
+API = 2
 I = ct.c_int
 P = ct.c_void_p
 
@@ -22,12 +22,14 @@ GPU = {
     "transfer": (I, P, P, P, I),
     "assemble": (I, I, P) + (P,) * 5 + (I,),
     "small": (I, I, P) + (P,) * 5 + (I,),
+    "unpack4": (I, P, P, P, P),
     "take": (I, P, P, P, P),
     "scatter": (I, P, P, P, P),
 }
 HOST = {
     "clef_gather": (None, (I, P, P, P)),
     "clef_stage": (None, (I, P, P, P, P, I)),
+    "clef_stage4": (None, (I, P, P, P, P, I)),
     "clef_plan": (I, (I, I) + (P,) * 5),
     "cpu_matched": (I, (I, I, I) + (P,) * 8),
 }

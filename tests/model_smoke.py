@@ -1,5 +1,6 @@
 """Opt-in tests for a verified source and the target GPU. Run as a script."""
 
+import argparse
 import json
 import sys
 import unittest
@@ -23,13 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 class ModelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.model = cls.enterClassContext(classifier(SOURCE))
+        cls.model = cls.enterClassContext(classifier(ARGS.source, format=ARGS.format))
         cls.text = json.loads((ROOT / "example.json").read_bytes())
         del cls.text["id"]
         cls.color = json.loads((ROOT / "color.json").read_bytes())
 
     def test_single_owner(self):
-        with self.assertRaises(SetupError), classifier(SOURCE):
+        with self.assertRaises(SetupError), classifier(ARGS.source, format=ARGS.format):
             self.fail("second model active")
 
     def test_reference_schema(self):
@@ -169,9 +170,14 @@ class ModelTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "too_many_tokens"):
             model.decide(sized(4097))
         self.assertEqual(measure(self.text), original)
-        self.assertEqual(model.experts.recent.slots, 5)
+        self.assertEqual(model.experts.recent.slots, 16 if ARGS.format == "q4" else 5)
+        if ARGS.format == "q4":
+            self.assertEqual(model.experts.share.count, 0)
 
 
 if __name__ == "__main__":
-    SOURCE = Path(sys.argv.pop(1))
-    unittest.main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--format", choices=("bf16", "q4"), default="bf16")
+    ARGS, extra = parser.parse_known_args()
+    unittest.main(argv=[sys.argv[0], *extra])
