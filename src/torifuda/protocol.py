@@ -1,4 +1,4 @@
-"""One text or image choice. Input failures must leave the model usable."""
+"""One shared state, joint questions. Input failures must leave the model usable."""
 
 import base64
 import binascii
@@ -19,6 +19,8 @@ IMAGE_LIMIT = 10 << 20
 PIXELS = 24_000_000
 CONTEXT = 4096
 BUDGET = 384
+MAX_QUESTIONS = 64
+MAX_CHOICES = 128
 MIME = {"PNG": "data:image/png;base64,", "JPEG": "data:image/jpeg;base64,"}
 
 
@@ -54,37 +56,61 @@ def nonblank(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def check_json(value):
+    # Keep the Python entry point consistent with string keys in JSON requests.
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise Invalid("invalid_request")
+            check_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            check_json(item)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise Invalid("invalid_request")
+    elif value is not None and not isinstance(value, (int, str)):
+        raise Invalid("invalid_request")
+
+
 def validate(request):
     if (
         not isinstance(request, dict)
         or request.keys() - {"model", "state", "questions", "images"}
         or request.get("model") != MODEL
-        or not isinstance(request.get("state"), str)
+        or not isinstance(request.get("state"), (str, dict, list))
     ):
         raise Invalid("invalid_request")
     questions = request.get("questions")
-    if not isinstance(questions, dict) or len(questions) != 1:
+    if not isinstance(questions, dict) or not 1 <= len(questions) <= MAX_QUESTIONS:
         raise Invalid("invalid_question")
-    ((name, question),) = questions.items()
-    if (
-        not nonblank(name)
-        or not isinstance(question, dict)
-        or set(question) != {"type", "instructions", "criteria"}
-        or question["type"] != "choice"
-        or not nonblank(question["instructions"])
-    ):
-        raise Invalid("invalid_question")
-    choices = question["criteria"]
-    if (
-        not isinstance(choices, dict)
-        or not 2 <= len(choices) <= 8
-        or not all(nonblank(k) and nonblank(v) for k, v in choices.items())
-    ):
-        raise Invalid("invalid_choices")
+    try:
+        check_json(request["state"])
+    except RecursionError as exc:
+        raise Invalid("invalid_request") from exc
     images = request.get("images", [])
     if not isinstance(images, list) or len(images) > 1:
         raise Invalid("invalid_images")
-    return name, choices
+    return {name: options(name, question) for name, question in questions.items()}
+
+
+def options(name, question):
+    if (
+        not nonblank(name)
+        or not isinstance(question, dict)
+        or question.keys() - {"type", "instructions", "criteria"}
+        or question.get("type") != "choice"
+        or not nonblank(question.get("instructions", name))
+    ):
+        raise Invalid("invalid_question")
+    choices = question.get("criteria")
+    if (
+        not isinstance(choices, dict)
+        or not 2 <= len(choices) <= MAX_CHOICES
+        or not all(nonblank(k) and nonblank(v) for k, v in choices.items())
+    ):
+        raise Invalid("invalid_choices")
+    return choices
 
 
 def image_url(path):
@@ -169,25 +195,32 @@ def grid(image, budget=BUDGET):
     return nh, nw
 
 
-def result(request, question_id, raw, tokens, cells):
-    name, choices = validate(request)
+def result(request, raw, tokens, cells):
+    fields = validate(request)
     if (
-        name != question_id
-        or list(raw) != sorted(choices)
-        or not all(math.isfinite(p) and 0 <= p <= 1 for p in raw.values())
-        or abs(math.fsum(raw.values()) - 1) > 1e-6
+        list(raw) != list(fields)
         or not 0 <= cells <= BUDGET
         or not cells < tokens <= CONTEXT
         or bool(cells) != bool(request.get("images"))
     ):
         raise RuntimeError("Unexpected decision output")
+    answers = {name: answer(choices, raw[name]) for name, choices in fields.items()}
+    usage = {"input_tokens": tokens, "image_tokens": cells, "output_tokens": 0}
+    return {"model": MODEL, "answers": answers, "usage": usage}
+
+
+def answer(choices, raw):
+    if (
+        list(raw) != sorted(choices)
+        or not all(math.isfinite(p) and 0 <= p <= 1 for p in raw.values())
+        or abs(math.fsum(raw.values()) - 1) > 1e-6
+    ):
+        raise RuntimeError("Unexpected option scores")
     # Encoding sorts IDs. Only a true tie is broken by the supplied order.
     winner = max(choices, key=raw.__getitem__)
-    answer = {
+    return {
         "type": "choice",
         "choice": winner,
         "confidence": round(raw[winner], 4),
         "probabilities": {key: round(raw[key], 4) for key in choices},
     }
-    usage = {"input_tokens": tokens, "image_tokens": cells, "output_tokens": 0}
-    return {"model": MODEL, "answers": {name: answer}, "usage": usage}

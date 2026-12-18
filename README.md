@@ -4,7 +4,7 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 English · [日本語](README.ja.md)
 
-**0.1.0, local development version.** Supply a question, text, two to eight possible answers and optionally one still image. Torifuda selects one answer and returns the probability of each option. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
+**Development branch after 0.1.0.** Supply text or structured data, one or more questions and optionally one still image. Torifuda selects one answer per question and returns each option’s probability. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
 ## Before downloading weights
 
@@ -14,7 +14,7 @@ English · [日本語](README.ja.md)
 | GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup checks for 11 GiB free as a precaution. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
-| Scope | A single `choice` question per request via CLI, Python or [local HTTP](HTTP.md). No AVX2-only mode, Q4/Q8 weights, video, multiple images, batching or text generation. |
+| Scope | 1–64 `choice` questions per request, 2–128 options each via CLI, Python or [local HTTP](HTTP.md). No AVX2-only mode, Q4/Q8 weights, video, multiple images, batching or text generation. |
 
 The classifier uses local files and CPU memory. Keep the BF16 release available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
 
@@ -191,6 +191,19 @@ uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file color.jso
 
 The 256×256 red and blue squares gave `red` (0.9980415105819702) and `blue` (0.9972712397575378). Both used 193 tokens including 64 image tokens. File and data URL inputs agreed. These are functional checks on simple examples.
 
+## Ask several questions about the same input
+
+```bash
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file joint.json
+```
+
+See [joint.json](joint.json). Use the same object in JSON Lines, Python or HTTP. Torifuda encodes
+an optional image once and processes all fields jointly in input order. Look up `intent` and
+`reason` by ID in `answers`. IDs, neighboring questions and their order affect the context, so
+separate calls can disagree. Each question can have 2–128 options. Up to 64 questions must
+fit **together** within 4,096 tokens. These are application limits. The head splits scores by
+the actual option counts. Invalid or oversized requests fail as a whole.
+
 ## Process one request at a time
 
 ```bash
@@ -199,7 +212,7 @@ uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --warm
 
 Omit `--file` to keep the model loaded. `--warm` optionally prefetches expert pages. Write one UTF-8 JSON object plus LF to standard input, flush and read one JSON line from standard output. Match `id` if present. Read standard error separately for startup diagnostics (`ready` and library paths). Close standard input to finish. Treat a missing response as failure.
 
-- The CLI defaults `model` to `Cloudflare/clef-2`. `state` is a required string and may be empty. The optional tracking `id` is a printable string of 1–128 characters and stays outside the model. The question name, instructions, option IDs and descriptions must be nonblank strings. Duplicate keys, unknown fields, arrays of requests, nonfinite numbers and reserved tokens in model inputs are rejected.
+- The CLI defaults `model` to `Cloudflare/clef-2`. `state` is required. Use a string (possibly empty), a JSON object or an array. The pinned encoder renders structured values with sorted keys, compact separators and Unicode preserved. The optional tracking `id` is a printable string of 1–128 characters and stays outside the model. Question names, instructions, option IDs and descriptions must be nonblank strings. Omitted instructions default to the question ID. Duplicate keys, unknown fields, arrays of requests, nonfinite numbers and reserved tokens in model inputs are rejected.
 - For `--file`, pass `--image` or include `images` in JSON. Never combine them. For JSON Lines, omit `images`, use `[]` or send one string in the array starting with `data:image/png;base64,` or `data:image/jpeg;base64,` followed by the Base64 payload. JSON cannot request local paths or network URLs.
 - The limits are 16 MiB of JSON before LF, 10 MiB per decoded image file, 24 million pixels and 200:1 aspect ratio in either direction. Only still PNG/JPEG files matching their declared format are supported. Images are EXIF-oriented, converted to RGB and resized with bicubic interpolation to a 32-pixel grid. Up to 384 image tokens count toward the 4,096-token total including question and options. Overlong requests are rejected without truncation.
 - The encoder sorts option IDs. The largest full-precision probability wins, with input order breaking exact ties. `answers` gives `confidence` and `probabilities` rounded to four decimal places. `raw` contains all unrounded probabilities. `usage.input_tokens` includes `image_tokens` and `output_tokens` is zero.

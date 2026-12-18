@@ -245,10 +245,12 @@ class _Classifier:
         # referenced by this request.
         with torch.autocast("cuda", dtype=torch.bfloat16):
             rows = torch.arange(n, device="cuda")[None]
-            (scores,) = self.head(last.bfloat16()[None], rows, torch.ones_like(rows), [encoded], lexical)[0]
-        (q,) = encoded.questions
-        raw = dict(zip(q.option_ids, scores.float().softmax(-1).tolist(), strict=True))
-        return result(request, q.question_id, raw, n, cells), {q.question_id: raw}
+            (logits,) = self.head(last.bfloat16()[None], rows, torch.ones_like(rows), [encoded], lexical)
+        raw = {
+            q.question_id: dict(zip(q.option_ids, scores.float().softmax(-1).tolist(), strict=True))
+            for q, scores in zip(encoded.questions, logits, strict=True)
+        }
+        return result(request, raw, n, cells), raw
 
     @torch.inference_mode()
     def gather(self, ids):

@@ -121,11 +121,20 @@ def patches(weights, image, dims):
 
 
 def encode(schema, processor, request):
-    name, choices = validate(request)
-    fields = (request["state"], name, request["questions"][name]["instructions"], *choices, *choices.values())
+    questions = validate(request)
+    try:
+        fields = [schema.render(request["state"])]
+    except (RecursionError, ValueError) as exc:
+        raise Invalid("invalid_request") from exc
+    for name, choices in questions.items():
+        fields.extend(
+            (name, request["questions"][name].get("instructions", name), *choices, *choices.values())
+        )
+    remaining = processor.tokenizer.max_bytes
     for field in fields:
         try:
-            if len(field.encode("utf-8")) > processor.tokenizer.max_bytes:
+            remaining -= len(field.encode("utf-8"))
+            if remaining < 0:
                 raise Invalid("too_many_tokens")
         except UnicodeEncodeError as exc:
             raise Invalid("invalid_request") from exc
@@ -146,13 +155,11 @@ def encode(schema, processor, request):
         raise
     if len(encoded.input_ids) > CONTEXT:
         raise Invalid("too_many_tokens")
-    (q,) = encoded.questions
-    if (
-        q.question_id != name
-        or list(q.option_ids) != sorted(choices)
-        or encoded.input_ids.count(248056) != sum(h * w for h, w in dims)
-    ):
-        raise RuntimeError("Unexpected schema or image positions")
+    if encoded.input_ids.count(248056) != sum(h * w for h, w in dims):
+        raise RuntimeError("Unexpected image positions")
+    for q, (name, choices) in zip(encoded.questions, questions.items(), strict=True):
+        if q.question_id != name or list(q.option_ids) != sorted(choices):
+            raise RuntimeError("Unexpected schema positions")
     return encoded, images, dims
 
 

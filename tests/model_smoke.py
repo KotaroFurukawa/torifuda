@@ -4,6 +4,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from torifuda.cuda import load_torch
 from torifuda.system import SetupError, check_cpu, check_environment
@@ -53,8 +54,53 @@ class ModelTests(unittest.TestCase):
                 expected = schema.render({"description": question["criteria"][key], "option_id": key})
                 self.assertEqual(list(encoded.input_ids[slice(*span)]), tokenizer.tokenize_segment(expected))
             raw = dict.fromkeys(q.option_ids, 1 / len(q.option_ids))
-            got = result(request, q.question_id, raw, len(encoded.input_ids), encoded.input_ids.count(248056))
+            got = result(
+                request, {q.question_id: raw}, len(encoded.input_ids), encoded.input_ids.count(248056)
+            )
             self.assertEqual(got["answers"][q.question_id], schema.systemone_answer(question, raw))
+
+    def test_joint_and_limits(self):
+        q = {"type": "choice", "instructions": "T", "criteria": {"a": "A", "b": "B"}}
+        state = {"場所": ["大阪", None], "台数": 3}
+        model = self.model
+        nine = dict(q, criteria={str(i): str(i) for i in reversed(range(9))})
+        for n in (2, 17, 18, 19):
+            questions = {str(i): q for i in reversed(range(n))}
+            questions["1"] = nine
+            request = dict(self.color, state=state, questions=questions)
+            if n == 2:
+                request["images"] = [image_url(ROOT / "examples/red.png")]
+            encoded, images, _ = inputs.encode(model.schema, model.processor, request)
+            reference = model.schema.encode_record(
+                model.processor.tokenizer,
+                dict(request, images=images, state=model.schema.render(state)),
+                processor=model.processor,
+            )
+            self.assertEqual(encoded.input_ids, reference.input_ids)
+            self.assertEqual(encoded.questions, reference.questions)
+            with patch.object(inputs, "vision", wraps=inputs.vision) as vision:
+                out, raw = model.classify(request)
+                self.assertEqual(vision.call_count, len(images))
+            self.assertEqual(list(out["answers"]), list(questions))
+            self.assertEqual(list(raw), list(questions))
+            for name, spec in questions.items():
+                self.assertEqual(out["answers"][name], model.schema.systemone_answer(spec, raw[name]))
+        for size in (8, 9, 127, 128, 129):
+            spec = dict(q, criteria={str(i): "x" for i in range(size)})
+            request = dict(self.color, questions={"q": spec})
+            if size > 128:
+                with self.assertRaisesRegex(Invalid, "invalid_choices"):
+                    model.decide(request)
+            else:
+                self.assertEqual(len(model.decide(request)["answers"]["q"]["probabilities"]), size)
+        request = dict(self.color, questions={str(i): q for i in range(64)})
+        self.assertEqual(len(model.decide(request)["answers"]), 64)
+        request["questions"]["64"] = q
+        with self.assertRaisesRegex(Invalid, "invalid_question"):
+            model.decide(request)
+        with self.assertRaisesRegex(Invalid, "reserved_token"):
+            model.decide(dict(self.text, state={"nested": ["<|image_pad|>"]}))
+        self.assertEqual(model.decide(self.text)["answers"]["intent"]["choice"], "return")
 
     def test_boundaries_and_history(self):
         model = self.model

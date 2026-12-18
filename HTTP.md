@@ -40,7 +40,7 @@ of [Cloudflare](https://huggingface.co/Cloudflare/clef-2/blob/0fe0dd34811ce74027
 | Field | Accepted or returned |
 |---|---|
 | model | Defaults to `Cloudflare/clef-2`. HTTP also echoes `jev-latest` and `openjev-latest` as aliases of this same fixed local model. No downloading or switching. |
-| state, questions | A string and one named choice with instructions and 2–8 named string criteria. Same limits as the CLI. |
+| state, questions | String, object or array and 1–64 named choices with 2–128 string criteria each. Try [joint.json](joint.json). Same limits as the CLI. |
 | images | Omit, send an empty array or send one PNG/JPEG data URL in an array. No paths, remote URLs or video. |
 | answers | Keyed by question ID. Choice is the maximum unrounded probability. Confidence is that probability, with both confidence and distribution rounded to four decimals. No entropy calculation. |
 | usage | Total input including image tokens counted once, zero output tokens. CLI and Python also break out image tokens. No timings or raw probabilities over HTTP. |

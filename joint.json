@@ -1,0 +1,16 @@
+{
+  "model": "Cloudflare/clef-2",
+  "state": {"item": "shoes", "message": "Wrong size. Could I return them?"},
+  "questions": {
+    "intent": {
+      "type": "choice",
+      "instructions": "What does the customer want?",
+      "criteria": {"return": "Return an item", "buy": "Buy a new item"}
+    },
+    "reason": {
+      "type": "choice",
+      "instructions": "Which issue is reported?",
+      "criteria": {"size": "Fit", "damage": "Damage", "other": "Another issue"}
+    }
+  }
+}

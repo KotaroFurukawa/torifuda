@@ -61,13 +61,13 @@ class Fixed:
         self.records.append(request)
         validate(request)
         raw = {"0": 0.8999874, "1": 0.1000126}
-        return result(request, "q", raw, 129, 64 if request.get("images") else 0), {"q": raw}
+        return result(request, {"q": raw}, 129, 64 if request.get("images") else 0), {"q": raw}
 
 
 class Decisions(unittest.TestCase):
     def test_tie_follows_input_and_not_sorted_ids(self):
         for p, expected in ((0.5, "1"), (0.500001, "0")):
-            choice = result(body(), "q", {"0": p, "1": 1 - p}, 40, 0)
+            choice = result(body(), {"q": {"0": p, "1": 1 - p}}, 40, 0)
             self.assertEqual(choice["answers"]["q"]["choice"], expected)
             self.assertEqual(choice["answers"]["q"]["confidence"], 0.5)
 
@@ -81,12 +81,12 @@ class Decisions(unittest.TestCase):
             ("q", {"1": 0.4, "0": 0.6}),
         ):
             with self.assertRaises(RuntimeError):
-                result(body(), q, raw, 120, 0)
+                result(body(), {q: raw}, 120, 0)
 
     def test_choice_limits(self):
-        for size in (2, 8):
+        for size in (2, 8, 9, 127, 128):
             validate(body(size))
-        for size in (1, 9):
+        for size in (1, 129):
             with self.assertRaises(Invalid):
                 validate(body(size))
 
@@ -96,9 +96,11 @@ class Decisions(unittest.TestCase):
             body(model="other"),
             body(unknown=1),
             body(state=None),
-            body(state={}),
+            body(state={1: "nonstring"}),
+            body(state={"bad": [float("nan")]}),
+            body(state=[None, object()]),
             body(questions={" ": question}),
-            body(questions={"a": question, "b": question}),
+            body(questions={"a": question, "b": dict(question, criteria={})}),
             body(images=None),
             body(images=["one", "two"]),
             body(questions={}),
@@ -116,6 +118,25 @@ class Decisions(unittest.TestCase):
         ):
             with self.assertRaises(Invalid):
                 validate(bad)
+
+    def test_order_and_joint_limits(self):
+        q = body()["questions"]["q"]
+        for count in (1, 2, 17, 18, 19, 63, 64, 65):
+            request = body(state={"文": ["値", None]}, questions={str(i): q for i in reversed(range(count))})
+            if count > 64:
+                with self.assertRaises(Invalid):
+                    validate(request)
+                continue
+            raw = {k: {"0": 0.5, "1": 0.5} for k in request["questions"]}
+            response = result(request, raw, 100, 0)
+            self.assertEqual(list(response["answers"]), list(request["questions"]))
+            self.assertTrue(all(a["choice"] == "1" for a in response["answers"].values()))
+            if count > 1:
+                with self.assertRaises(RuntimeError):
+                    result(request, dict(reversed(raw.items())), 100, 0)
+            raw.pop("0")
+            with self.assertRaises(RuntimeError):
+                result(request, raw, 100, 0)
 
     def test_bad_json(self):
         for bad in (

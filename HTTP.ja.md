@@ -40,7 +40,7 @@ PY
 | 項目 | 受け付ける内容と応答 |
 |---|---|
 | model | 既定は `Cloudflare/clef-2`。HTTP では `jev-latest` と `openjev-latest` も別名として受け取り、その名を返します。同じ固定モデルを使い、取得や切替は行いません。 |
-| state, questions | 文字列と、指示文・文字列候補 2〜8 個を持つ名前付き choice 1 問。上限は CLI と共通です。 |
+| state, questions | 文字列・オブジェクト・配列のいずれかと、文字列候補 2〜128 個を持つ名前付き choice 1〜64 問。[joint.json](joint.json) を送れます。上限は CLI と共通です。 |
 | images | 省略、空配列、PNG/JPEG データ URL 1 個の配列。パス、外部 URL、動画は開きません。 |
 | answers | 設問 ID ごとに丸め前確率が最大の選択肢を返します。confidence はその確率で、各候補の確率とともに小数 4 桁に丸めます。エントロピーは使いません。 |
 | usage | 画像分を 1 回数えた総入力と出力 0。画像の内数は CLI と Python で取得できます。HTTP には時間や丸め前の値を含めません。 |
