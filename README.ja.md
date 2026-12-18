@@ -1,0 +1,257 @@
+# Torifuda（取り札）
+
+Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with Strata’s Qwen4 kernels.
+
+[English](README.md) · 日本語
+
+**0.1.0 開発版（ローカル利用向け）。** 文章、設問、2〜8 個の候補を渡すと、一つの答えと候補ごとの確率を返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
+
+## 原本を入手する前に
+
+| 項目 | 確認した構成と制約 |
+|---|---|
+| ホスト | Linux x86-64、Xeon Silver 4108。OS で Skylake AVX-512 相当の命令が使えること。試験機の RAM は約 93 GiB。最低容量は未確定です。 |
+| GPU | 可視の sm_86 を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB の空きが必要です。他の GPU 利用は止めておきます。 |
+| ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
+| 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
+| 対応範囲 | 1 件に `choice` 1 問。AVX2 のみの環境、Q4・Q8 重み、動画、複数画像、バッチ、文章生成、HTTP サービスは対象外です。 |
+
+ローカルファイルと CPU メモリを使います。判定中も BF16 原本を残してください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
+
+## ソースの準備
+
+次のどちらかを選びます。公開案内に従って Torifuda と Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
+
+### `torifuda.tar` を使う場合
+
+公開案内の SHA-256 とコミットを照合します。`torifuda-0.1.0` がまだ存在しない場所で `tar -xkf torifuda.tar` を実行すると、`STRATA_REVISION` を含むすべてのファイルが **`torifuda-0.1.0/`** に入ります。`cd ./torifuda-0.1.0` で移動してください。
+
+Strata のソースは同梱していません。隣に固定版の Strata を新しく用意する場合は、展開した Torifuda のディレクトリから次を実行します。成功したら[構築手順](#torifuda-を構築する)へ進んでください。
+
+```bash
+(
+  set -euo pipefail
+  mkdir ../Strata
+  git clone --no-checkout https://github.com/Niko1221/Strata.git ../Strata
+  git -C ../Strata checkout --detach "$(cat STRATA_REVISION)"
+)
+```
+
+### Git から取得する場合
+
+`TORIFUDA_REPO` に Torifuda の Git リポジトリの URL またはパスを設定し、空の作業先で Bash から実行します。信頼できる取得元を使ってください。通常の ZIP では必要な Git の参照が欠けます。
+
+```bash
+git clone --recurse-submodules "$TORIFUDA_REPO" torifuda
+cd ./torifuda
+git submodule status -- third_party/strata
+git rev-parse HEAD:third_party/strata
+git -C third_party/strata rev-parse HEAD 'HEAD^{tree}'
+```
+
+通常の clone 後や版の切替後は、手元の変更を退避し、作業ツリーがきれいな状態で `git submodule update --init --recursive` を実行します。`--remote` は付けません。
+
+## Torifuda を構築する
+
+[公式 Strata](https://github.com/Niko1221/Strata/tree/7db50583baa0cb355bcb156cd51651260c771546) は Git に記録した `7db50583baa0cb355bcb156cd51651260c771546`（tree `48adcb9b3df1beb459c23b6779a2b9e830115020`）を使用します。構築前後に Strata の追跡ファイルの内容、ステージ済みの変更、無視対象を含む追加ファイルを検査します。Torifuda の `native/` 内も CMake 定義とローカルの変更を含めて全ファイルを照合します。ソース以外はこのディレクトリに置かないでください。記録上の Torifuda HEAD は基準版を示し、ファイル別のハッシュが実際の入力を示します。
+
+Linux x86-64 用の NVIDIA Toolkit 12.6.3 を選びます。nvcc と主要ヘッダーは公式再配布版と同じバイト列が必要です。標準外の場所なら次のように指定します。既に正しい nvcc が `PATH` にあり、他の CUDA 指定がない場合は省略できます。
+
+```bash
+export CUDAToolkit_ROOT=/path/to/cuda-12.6
+export CUDACXX="$CUDAToolkit_ROOT/bin/nvcc"
+```
+
+以前の版をお使いの場合も、新しいシェルから以下の同期と再構築を行い、判定プロセスを起動し直してください。古い `native.json` は使用できません。構築と実行は Torch の依存パッケージが提供する `libcudart.so.12` を共有します。Toolkit の lib ディレクトリを `LD_LIBRARY_PATH` に追加せず、別の Runtime を先にロードする指定を外してください。ドライバーが表示する CUDA 対応上限は選択した Toolkit の版とは別です。
+
+Torifuda 直下で実行します。初回の同期には依存先への接続が必要です。`doctor` の JSON で `build_errors`（構築ツール）と `runtime_errors`（CPU・Torch・GPU と Runtime）を確認します。原本の保存先の空きは別に確認してください。
+
+```bash
+uv sync --locked
+uv run --frozen --offline torifuda doctor
+```
+
+**Git の submodule を使う場合**は `uv run --frozen --offline torifuda build` を実行します。
+
+**`torifuda.tar` の場合**は次のコマンドで隣の Strata を指定します。同じ固定版のきれいな Git 作業ツリーがあれば、その絶対パスに置き換えられます。submodule が未初期化でも使えます。判定時は Git も Strata ソースも不要です。
+
+```bash
+uv run --frozen --offline torifuda build --strata-source "$PWD/../Strata"
+```
+
+構築・判定時は [Strata の prefill 経路を選ぶ変数](src/torifuda/system.py)を未設定にしてください。`STRATA_Q4_NO_CHUNK` は空文字でも経路が変わります。`STRATA_GDN_CHUNK_PROF` も空文字で有効になり、64〜127 トークンでは JSON Lines に計測結果が混入し得ます。`STRATA_Q4_PF_GDN_TC`、`STRATA_QSA_WARD_LSA` なども含め、ライブラリを読む前に変数名だけを示して停止します。ネイティブ側から見える環境を調べ、変数の削除は行いません。Strata 自身は `STRATA_ROPE_TABLE=1` を設定し、`STRATA_ATTN_DAILY` がなければ補います。既存の RoPE 設定が異なる場合は上書き前に停止します。上流の既定値のまま同じプロセスで再生成できます。
+
+拒否された場合は、該当する変数を解除してから新しいプロセスで実行してください。初回の判断を保持する処理があります。利用中は別スレッドからも環境を変更しないでください。
+
+### 再構築とオフライン実行
+
+毎回 `build/` 内の新しいディレクトリで構築し、成功時だけ `build/native.json` を置き換えます。読込み時には共有ライブラリ 2 本のハッシュ、埋め込まれたビルド ID と API 版、必須関数を確認します。手元にネイティブソースがあれば照合し、ソースアーカイブや Git を使えるチェックアウトでは Strata の固定版も照合します。文書変更だけなら再構築は不要です。古い記録、入力の変更、実行物の不一致がある場合はビルドコマンドを再実行し、新しいプロセスを起動してください。
+
+構築時に CMake の選択、Ninja が記録したヘッダー、リンク時の実体と ELF 依存を検査します。起動時には識別情報・マップ・API 版と関数の解決先を確認します。異なる実体が混在した場合は環境を修正し、新しいプロセスでやり直してください。構築後は `.venv/bin/torifuda doctor --runtime-only` で Git や Toolkit を要さず共有ライブラリまで確認できます。
+
+隔離実行用には、対応する Python パッケージ、`build/native.json` と、その記録が指す `build/<directory>/` の `.so` 2 本を配置できます。Git、`native/`、Strata ソースは不要です。信頼できるファイルを使用してください。照合では取り違えや再構築の漏れを検知します。配布元の真正性は保証できません。
+
+### Git からソースアーカイブを作る
+
+依存を同期した Torifuda の clone で、新しい出力先を指定します。コミット済みの HEAD を、そのコミットの `pyproject.toml` に記載した版に応じて `torifuda-<version>/` にまとめます。`STRATA_REVISION` には Strata の gitlink から完全なコミット ID と末尾の LF を書き込みます。Git 作業ツリーでは版ファイルがあっても HEAD の gitlink が優先されます。
+
+```bash
+(
+  set -euo pipefail
+  uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.1.0/STRATA_REVISION)
+)
+```
+
+## BF16 原本の用意
+
+[Cloudflare/clef-2 の固定版](https://huggingface.co/Cloudflare/clef-2/tree/0fe0dd34811ce7402715d7f37ea48ae3147394df)の配置先を絶対パスで指定します。利用条件と [joint_schema_model.py](https://huggingface.co/Cloudflare/clef-2/blob/0fe0dd34811ce7402715d7f37ea48ae3147394df/joint_schema_model.py) の中身を確認してください。Torifuda は符号化と判定ヘッドのためにこの Python ファイルを利用者の権限で実行します。ハッシュの一致が示すのは内容の同一性です。実行を信頼できるかは利用者が判断してください。
+
+```bash
+CLEF2_SRC=/path/to/clef-2
+```
+
+この版の全 50 ファイルが手元にあれば再利用できます。実ディレクトリと通常ファイルを使います。リンクを含むキャッシュなら、もう一式の容量を確保し、`cp -RL /path/to/snapshot "$CLEF2_SRC"` で新規ディレクトリに実体化してください。原本はリポジトリの外に置きます。必要なファイルは `.gitattributes` やトークナイザーを含む [pins.json](src/torifuda/pins.json) の一覧です。ベースの Qwen4 単体では判定ヘッドが不足します。
+
+新しく curl で取得する場合は、親だけが存在する**未作成の保存先**を指定し、次の例で固定リストを順に取得します。実機試験では既存原本を照合して使いました。この例での全量再取得は未確認です。
+
+```bash
+(
+  set -euo pipefail
+  rev=0fe0dd34811ce7402715d7f37ea48ae3147394df
+  mkdir "$CLEF2_SRC"
+  uv run --frozen --offline python -c 'import json
+for name, pin in json.load(open("src/torifuda/pins.json"))["files"].items():
+    print(name, pin["size"], pin["sha256"])' |
+  while read -r name size sha; do
+    target="$CLEF2_SRC/$name"
+    [[ ! -L "$target" && ! -L "$target.part" ]] || exit 1
+    if [[ -f "$target" && $(stat -c %s "$target") == "$size" ]] &&
+       printf '%s  %s\n' "$sha" "$target" | sha256sum --check --status; then
+      continue
+    fi
+    curl -q -fL --retry 3 "https://huggingface.co/Cloudflare/clef-2/resolve/$rev/$name" -o "$CLEF2_SRC/$name.part"
+    test "$(stat -c %s "$target.part")" = "$size"
+    printf '%s  %s\n' "$sha" "$target.part" | sha256sum --check --status
+    mv -T "$target.part" "$target"
+  done
+)
+```
+
+途中で止まった場合は、前の取得処理が終了したことを確認し、自分で作ったこの取得専用ディレクトリに限って、同じ例から `mkdir` の行だけを省いて再実行します。サイズと SHA-256 が合う完成品は再利用し、欠落・不一致分をファイル単位で取り直します。`.part` は先頭から上書きし、照合後にだけ完成品へ移します。共有先や他のデータのある場所では実行しないでください。最後に必ず次の全件検証を行います。
+
+コードを確認して同意できたら、全ファイルのサイズと SHA-256 を検証し、同意を記録します。このコマンド自体はモデルを実行しません。
+
+```bash
+uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-code
+```
+
+成功時は `"verified": 50` と `"trust_model_code": true` が含まれます。`--trust-model-code` を外して検証すると、過去の同意も含めて未同意の状態になります。初回の `decide` にこのオプションを付けても全件検証します。原本と検証記録（`$XDG_CACHE_HOME/torifuda` または `~/.cache/torifuda`）は信頼できるローカルストレージに置き、記録は原本の外に保存してください。使用中の原本は変更しないでください。
+
+毎起動時に版、実パス、デバイス、inode、サイズと時刻を照合し、実行する Python のバイト列を再度ハッシュします。差があれば再検証が必要です。原本全体のハッシュを取り直すには `verify` を再実行します。判定時も同じキャッシュの保存先を使ってください。
+
+### Python の起動時間
+
+通常は `uv sync --locked` を使います。プロセスを何度も起動し直す場合は、代わりに `uv sync --locked --compile-bytecode` を選べます。試験では導入時にバイトコードが約 111 MiB 増えました。連続して判定するなら、一つのモデルを保持すると起動を繰り返さずに済みます。
+
+以下はヘッドの読込みを変更する前の開発版での参考値です。現行版の回収回数は未測定です。上記の試験機で依存キャッシュと `--warm` を使い、書込み可能な新規の Python 3.12.3 環境 4 組で順序を交互にして比較しました。同期と `doctor` を含めると、事前生成で文章の初回答までの見積もりが組内差の中央値で 1.07 秒長くなりました。ビルドと原本全体の検証は別に 1 回測り、共通費として加えています。再起動から文章の初回答までは 全 4 組で短縮しましたが、組内差の中央値は 9.9 ミリ秒です。費用の回収には追加で約 108 回の起動が必要という試算です。標本が少なく、時間のばらつきに左右されます。
+
+原本の Python は検証したバイト列から直接実行し、原本側の `.pyc` は読みません。生成したキャッシュは配布しないでください。
+
+## 文章と静止画を判定する
+
+Torifuda は EXIF の向きを補正し、画像を最大 384 画像トークンに収めます。異なる向きや解像度で画像を扱うクライアントとは、回答も変わることがあります。確率で振り分ける場合は、実際に使う入力で確認してください。
+
+[example.json](example.json) は、靴の問い合わせを返品、配送状況の確認、新規注文から選ぶ設問です。
+
+```json
+{"model":"Cloudflare/clef-2","id":"sample-01","state":"届いた靴のサイズが合わず、返品を希望します。","questions":{"intent":{"type":"choice","instructions":"問い合わせの目的を選んでください。","criteria":{"return":"返品","delivery":"配送状況の確認","new":"新規注文"}}}}
+```
+
+```bash
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file example.json
+```
+
+試験機での出力です。選ばれた候補は `return` です。閾値と比べるときは `raw` の丸め前の値を使います。
+
+```json
+{"id": "sample-01", "model": "Cloudflare/clef-2", "answers": {"intent": {"type": "choice", "choice": "return", "confidence": 0.9962, "probabilities": {"return": 0.9962, "delivery": 0.0019, "new": 0.0019}}}, "usage": {"input_tokens": 158, "image_tokens": 0, "output_tokens": 0}, "raw": {"intent": {"delivery": 0.0018993173725903034, "new": 0.0019114612368866801, "return": 0.9961891770362854}}}
+```
+
+主な色を問う [color.json](color.json) はそのままに、画像ファイルだけを替えます。
+
+```json
+{"model":"Cloudflare/clef-2","state":"","questions":{"color":{"type":"choice","instructions":"画像の主な色を選んでください。","criteria":{"red":"赤","blue":"青"}}}}
+```
+
+```bash
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file color.json --image examples/red.png
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file color.json --image examples/blue.png
+```
+
+256×256 の赤と青の正方形で、順に `red`（0.9980415105819702）、`blue`（0.9972712397575378）となりました。いずれも画像 64 を含む計 193 トークンです。ファイルとデータ URL で結果が一致しました。これらの数値は簡単な例での動作確認です。
+
+## 連続して 1 件ずつ処理する
+
+```bash
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --warm
+```
+
+`--file` を外すとモデルを保持します。`--warm` は任意で、エキスパートのページを先読みします。標準入力に UTF-8 の JSON オブジェクト 1 個と LF を書いて flush し、標準出力から JSON を 1 行読みます。`id` を付けた場合は照合してください。起動時の診断（`ready` とライブラリのパス）は標準エラーから別に読みます。終了時は標準入力を閉じます。応答がない場合は失敗として扱います。
+
+- CLI での `model` の既定値は `Cloudflare/clef-2` です。`state` は必須の文字列で、空文字も使えます。任意の追跡用 `id` は印字可能な 1〜128 文字で、モデルには渡しません。設問名、指示、候補 ID と説明には空白以外の文字が必要です。キーの重複、未知フィールド、リクエスト配列、非有限値、モデル入力中の予約トークンは拒否します。
+- `--file` では `--image` と JSON 内の `images` のどちらか一方だけを使います。JSON Lines では `images` を省略するか、空配列 `[]`、または `data:image/png;base64,` か `data:image/jpeg;base64,` で始まる Base64 データ URL 1 個の配列を渡します。JSON 内のパスや外部 URL は開きません。
+- JSON は LF を除いて 16 MiB、Base64 復号後の画像ファイルは 10 MiB、2,400 万画素、長辺と短辺の比は 200 倍までです。形式の合う静止 PNG/JPEG に限ります。EXIF の向きを補正し、RGB に変換し、32 画素単位の格子に合わせてバイキュービック補間で拡大縮小します。画像は最大 384 トークンで、設問・候補を含む合計は 4,096 トークンまでです。超過時は切り詰めず拒否します。
+- 候補は ID 昇順で符号化し、丸め前確率が最大の候補を選びます。完全同点なら入力の記載順を優先します。`answers` の `confidence` と `probabilities` は小数 4 桁に丸めます。`raw` は全候補の丸め前の値です。`usage.input_tokens` は `image_tokens` を含み、`output_tokens` は 0 です。
+- 不正行には固定のエラーコード、1 始まりの行番号、取得できた場合は検証済みの `id` を返します。長すぎる行も末尾まで読み捨てて次へ進みます。2 行目でキーが重複したときの応答例です。
+
+```json
+{"error":"duplicate_key","line":2}
+```
+
+| 終了コード | 意味 |
+|---|---|
+| 0 | 全件成功。 |
+| 1 | 環境、検証、推論、終了処理の致命的な失敗。後続の処理を停止。 |
+| 2 | 1 件以上の入力不備、またはコマンド引数の誤り。 |
+
+Python からは `torifuda.runtime.classifier` を使い、`with classifier(Path(source)) as model:` の中で `model.decide(request)` を呼びます。`model`、`state`、`questions` と任意の `images` を渡すと、`model`、`answers`、`usage` が返ります。追跡 ID と丸め前確率は CLI が扱います。1 プロセスにつきモデルは一つとし、使い終わったら閉じます。
+
+PyTorch の既定の浮動小数点型は float32、既定デバイスは CPU にしてください。生成時と判定ごとに両方の設定を確認します。CPU・CUDA の autocast や別デバイスのコンテキストを抜け、既定の設定に戻してから再試行してください。処理中はプロセス全体の設定を変えないでください。
+
+文章や画像を繰り返し判定するときは、1 個の classifier を開いたままにし、生成から各判定、終了まで同じスレッドで行います。複数のスレッドから依頼を受ける場合は、専用ワーカー 1 本に順に渡すか、CLI の 1 プロセスに JSON Lines で入力します。呼び出しは必ず直列にしてください。GPU は専用で使い、判定の途中で別の CUDA 処理を開始しないでください。
+
+正常終了後に開き直すと、計算用と転送用の CUDA ストリームは同じ組を使い、重みと判定用キャッシュは作り直します。毎回開き直すとホストメモリ使用量が増えることがあります。複数のスレッドを順に使うと、スレッド終了後も CUDA の作業領域が余分に残り、短文用の追加キャッシュを確保できずに転送量が増えることがあります。依頼ごとにスレッドを作って終了を待つ方法でも、ホストメモリ使用量が増える場合があります。プロセスのメモリ使用量と VRAM の空きを監視してください。処理の区切りで資源を回収するには、classifier を正常に閉じてプロセスを終了します。
+
+推論や初期化に失敗したら `with` を抜けます。最初の例外を保ち、終了時に失敗した処理名を `__notes__` に記録します。CLI はその処理名を標準エラーに出します。終了だけが失敗した場合も終了コードは 1 です。初期化の途中で中断しても、未完了の作業がなく解放を確認できれば同じプロセスで再生成できます。同期・終了などの成否が不明なら再開を拒否します。再起動を求められた場合や CUDA 障害時には旧プロセスを終了し、`nvidia-smi` で旧 PID が消えたことと空きを確認し、新しいプロセスで `doctor --runtime-only` を通してから起動し直してください。
+
+## 試験とトラブル対応
+
+依存の同期後、重みや GPU を使わずに単体試験を実行できます。
+
+```bash
+uv run --frozen --offline python -m unittest discover -s tests -v
+```
+
+次の 1 行目はビルドと対象 GPU が必要です。2 行目は検証と同意を済ませた原本も使い、文章と 2 枚の画像、参照コードとの符号化照合、キャッシュ切替、入力長の境界を確認します。
+
+```bash
+uv run --frozen --offline python tests/native_smoke.py
+uv run --frozen --offline python tests/model_smoke.py "$CLEF2_SRC" -v
+```
+
+モデルなしの GPU 異常系試験は [native_lifecycle.cpp](tests/native_lifecycle.cpp) 冒頭の手順で構築し、`"$BUILD/lifecycle"` を実行します。`BUILD` は `build/native.json` の `directory` に対応する `build/` 以下の絶対パスです。専用の実行ファイル内で CUDA の失敗を模擬し、部分確保の解放と再初期化を確認します。 `CUDART` は `build/native.json` の `cuda.library` が指すファイルの絶対パスにします。
+
+起動できないときは `doctor`、原本の版、GPU の空きを確認してください。選択されたビルド先、仮想環境、CUDA ライブラリ、検証済み原本は残します。原本を移動・変更した場合は再検証します。
+
+## サポート
+
+窓口の開設後、試験した構成で再現する不具合は **Torifuda 自身の GitHub Issues** にお寄せください。Torifuda の版、GPU 型番、ソフトウェアのバージョン、架空のデータを使った最小の再現例があると助かります。私的な入力、重み、ローカルパスは除いてください。可能な範囲で対応します。返信期限や個別の導入支援はお約束できません。
+
+脆弱性の疑いがある場合は詳細を公開せず、Torifuda リポジトリの **Security → Report a vulnerability** からお知らせください。非公開窓口が開いていない場合は、開設まで詳細の共有をお待ちください。
+
+## ライセンスと開発について
+
+Copyright © 2026 KotaroFurukawa。Torifuda 独自のコード・文書・例は [MIT ライセンス](LICENSE)、Qwen4 のトークン分割規則は [Apache-2.0](LICENSES/clef-2-LICENSE.txt) です。出典と変更点は[第三者表示](THIRD_PARTY_NOTICES.md)に記載しています。
+
+Torifuda は独立したプロジェクトです。報告は Torifuda 側で受け付け、上流でも再現するかを確認してから、必要に応じて保守担当者が連絡します。実装と試験には AI コーディングエージェントを利用しました。回帰試験、文章・画像の判定比較、RTX 3060 での 1 時間連続運転を実施し、別の AI エージェントがコードと検証記録をレビューしました。

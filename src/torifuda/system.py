@@ -1,0 +1,205 @@
+"""Host checks that run before loading the AVX-512 or CUDA extensions."""
+
+import ctypes
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from importlib.metadata import version
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BUILD = ROOT / "build"
+FLAGS = {
+    "avx",
+    "avx2",
+    "f16c",
+    "fma",
+    "bmi1",
+    "bmi2",
+    "popcnt",
+    "avx512f",
+    "avx512bw",
+    "avx512cd",
+    "avx512dq",
+    "avx512vl",
+}
+MIN_FREE = 11 * 2**30
+
+
+class CleanupNote(str):
+    """A fixed stage description that the CLI may forward to stderr."""
+
+
+class SetupError(RuntimeError):
+    """Safe diagnostic for an unmet setup requirement."""
+
+
+# Strata's q4_lite CUDA prefill on sm_86. Recheck these entry switches
+# when changing the gitlink, geometry, KV format or supported devices.
+_PREFILL_SWITCHES = (
+    # Device dispatch (emulate.hpp, nv8211.hpp).
+    "STRATA_EMULATE_CC",
+    "STRATA_NV8211",
+    "STRATA_SM86_PERF",
+    # q4_gdn.cu, q4_gdn_tc.cu and the remainder in verify_kernels.cu.
+    "STRATA_Q4_NO_CHUNK",
+    "STRATA_Q4_PF_GDN_TC",
+    # A 64-token prefix (<128) takes gdn_chunk.cu and can print to stdout.
+    "STRATA_GDN_CHUNK_PROF",
+    "STRATA_Q4_GDN_TC_TILES",
+    "STRATA_Q4_GDN_TC_NORM",
+    "STRATA_Q4_M_NORM_FUSE",
+    "STRATA_Q4_GDN_FUSE_IN",
+    "STRATA_Q4_GDN_FUSE_IN_EXACT",
+    "STRATA_GDN_SPLIT",
+    "STRATA_GDN_W64_PIPE",
+    "STRATA_GDN_BV8",
+    # Attention state, optional LSA scans, scores, top-k and FP16 KV
+    # prompt attention. Q4_ARCH also enables GDN normalization fusion.
+    "STRATA_Q4_ARCH",
+    "STRATA_Q4_ARCH_EXACT",
+    "STRATA_QSA_WARD_LSA",
+    "STRATA_QSA_LSA_SCAN",
+    "STRATA_QSA_WARP",
+    "STRATA_SELECT_TC_V2",
+    "STRATA_SELECT_F16",
+    "STRATA_TOPK_OLD",
+    "STRATA_TOPK_CAPACITY_GUARD",
+    "STRATA_TOPK_ACTIVE_ANY",
+    "STRATA_TOPK_WIDE_V2",
+    "STRATA_TOPK_512",
+    "STRATA_QSA_PA_V3",
+)
+
+
+if sys.platform == "linux":
+    # Reuse the function, never its result. PyDLL keeps the GIL during getenv.
+    _getenv = ctypes.PyDLL(None).getenv
+    _getenv.argtypes = (ctypes.c_char_p,)
+    _getenv.restype = ctypes.c_char_p
+
+
+def check_environment():
+    """Check the same environment as Strata, including libc-only changes."""
+    if sys.platform != "linux":
+        return  # check_cpu reports unsupported hosts
+    # os.environ can be stale in either direction.
+    for name in _PREFILL_SWITCHES:
+        if _getenv(name.encode("ascii")) is not None:  # even an empty NO_CHUNK counts
+            raise SetupError("Unsupported Strata setting: " + name)
+    # attn_global_init always sets ROPE_TABLE to 1 and sets ATTN_DAILY
+    # only if absent. Preserve conflicting caller state by stopping first.
+    if _getenv(b"STRATA_ROPE_TABLE") not in (None, b"1"):
+        raise SetupError("Unsupported Strata setting: STRATA_ROPE_TABLE")
+
+
+def check_cpu():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise SetupError("Linux x86-64 required")
+    # Linux reports AVX flags only with the corresponding OS state support.
+    flags = [
+        set(line.split(":", 1)[1].split())
+        for line in Path("/proc/cpuinfo").read_text().splitlines()
+        if line.startswith("flags") and ":" in line
+    ]
+    missing = FLAGS - (set.intersection(*flags) if flags else set())
+    if missing:
+        raise SetupError("Missing CPU/OS support for " + ", ".join(sorted(missing)))
+
+
+def check_gpu(torch):
+    from .cuda import runtime
+
+    loaded = runtime(torch)
+    if torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (8, 6):
+        raise SetupError("Make exactly one sm_86 GPU visible")
+    free, total = torch.cuda.mem_get_info()
+    if free < MIN_FREE:
+        raise SetupError(f"Need at least 11 GiB of free VRAM at startup ({free // 2**20} MiB available)")
+    return {
+        "name": torch.cuda.get_device_name(),
+        "free": free,
+        "total": total,
+        "torch_cuda": torch.version.cuda,
+        "cudart": loaded,
+    }
+
+
+def libraries():
+    names = ("libtorifuda", "libcuda", "libcublas", "libtorch", "libgomp", "libcudnn")
+    return sorted(
+        {
+            line.split(maxsplit=5)[-1]
+            for line in Path("/proc/self/maps").read_text().splitlines()
+            if any("/" + name in line for name in names)
+        }
+    )
+
+
+def doctor(*, runtime_only=False):
+    from . import cuda
+
+    report = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "disk_free": shutil.disk_usage(ROOT).free,
+        "model_bytes": 113870203964,
+        "packages": {name: version(name) for name in ("torch", "numpy", "pillow", "tiktoken", "safetensors")},
+    }
+    errors = []
+    try:
+        check_cpu()
+    except SetupError as exc:
+        errors.append(str(exc))
+    else:
+        report["cpu"] = "skylake-avx512"
+        try:
+            check_environment()
+            torch = cuda.load_torch()
+
+            report["gpu"] = check_gpu(torch)
+            if runtime_only:
+                from .build import load
+
+                load()
+            report["loaded"] = libraries()
+        except (RuntimeError, OSError, ImportError) as exc:
+            errors.append(str(exc) if isinstance(exc, SetupError) else "Cannot initialize CUDA / Torch")
+    if sys.platform == "linux":
+        report["memory_kib"] = {
+            k.rstrip(":"): int(v)
+            for k, v, *_ in (line.split() for line in Path("/proc/meminfo").read_text().splitlines())
+            if k in ("MemAvailable:", "MemTotal:")
+        }
+        report["driver"] = (
+            Path("/proc/driver/nvidia/version").read_text().splitlines()[0]
+            if Path("/proc/driver/nvidia/version").exists()
+            else "unknown"
+        )
+    report["runtime_errors"] = errors.copy()
+    if runtime_only:
+        report["errors"] = errors
+        return report
+    build_errors = []
+    try:
+        report["toolkit"] = cuda.toolkit()
+    except SetupError as exc:
+        build_errors.append(str(exc))
+    for tool in ("git", "uv", "cmake", "ninja", "c++", "readelf"):
+        try:
+            path = shutil.which(tool)
+            if not path:
+                raise OSError
+            lines = subprocess.check_output([path, "--version"], text=True, timeout=10).splitlines()
+            report[tool] = {"path": path, "version": lines[0]}
+            if tool == "cmake" and tuple(map(int, lines[0].split()[-1].split(".")[:2])) < (3, 24):
+                build_errors.append("CMake >= 3.24 required")
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            build_errors.append("Check installation and PATH for " + tool)
+    report["build_errors"] = build_errors
+    errors.extend(build_errors)
+    report["library_path"] = os.getenv("LD_LIBRARY_PATH", "")
+    report["errors"] = errors
+    return report

@@ -1,0 +1,255 @@
+"""Contract checks using a fixed classifier, entirely offline."""
+
+import base64
+import io
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from torifuda import cli
+from torifuda.protocol import (
+    IMAGE_LIMIT,
+    LINE_LIMIT,
+    MIME,
+    MODEL,
+    Invalid,
+    grid,
+    image_url,
+    parse,
+    read_image,
+    result,
+    validate,
+)
+
+HERE = Path(__file__).resolve().parents[1]
+
+
+def body(size=2, **extra):
+    question = {
+        "type": "choice",
+        "instructions": "pick",
+        "criteria": {str(i): str(i) for i in reversed(range(size))},
+    }
+    return {"model": MODEL, "state": "", "questions": {"q": question}, **extra}
+
+
+def encode(obj):
+    return json.dumps(obj).encode() + b"\n"
+
+
+def uri(data, fmt="PNG"):
+    return MIME[fmt] + base64.b64encode(data).decode()
+
+
+def picture(size=(10, 10), fmt="PNG", **kwargs):
+    buffer = io.BytesIO()
+    Image.new("L", size).save(buffer, format=fmt, **kwargs)
+    return uri(buffer.getvalue(), fmt)
+
+
+class Fixed:
+    def __init__(self):
+        self.records = []
+
+    def classify(self, request):
+        self.records.append(request)
+        validate(request)
+        raw = {"0": 0.8999874, "1": 0.1000126}
+        return result(request, "q", raw, 129, 64 if request.get("images") else 0), {"q": raw}
+
+
+class Decisions(unittest.TestCase):
+    def test_tie_follows_input_and_not_sorted_ids(self):
+        for p, expected in ((0.5, "1"), (0.500001, "0")):
+            choice = result(body(), "q", {"0": p, "1": 1 - p}, 40, 0)
+            self.assertEqual(choice["answers"]["q"]["choice"], expected)
+            self.assertEqual(choice["answers"]["q"]["confidence"], 0.5)
+
+    def test_misrouted_or_invalid_outputs_are_fatal(self):
+        for q, raw in (
+            ("r", {"0": 0.5, "1": 0.5}),
+            ("q", {"0": 1.0}),
+            ("q", {"0": 1.1, "1": -0.1}),
+            ("q", {"0": float("nan"), "1": 1.0}),
+            ("q", {"0": 0.9, "1": 0.2}),
+            ("q", {"1": 0.4, "0": 0.6}),
+        ):
+            with self.assertRaises(RuntimeError):
+                result(body(), q, raw, 120, 0)
+
+    def test_choice_limits(self):
+        for size in (2, 8):
+            validate(body(size))
+        for size in (1, 9):
+            with self.assertRaises(Invalid):
+                validate(body(size))
+
+    def test_invalid_fields(self):
+        question = body()["questions"]["q"]
+        for bad in (
+            body(model="other"),
+            body(unknown=1),
+            body(state=None),
+            body(state={}),
+            body(questions={" ": question}),
+            body(questions={"a": question, "b": question}),
+            body(images=None),
+            body(images=["one", "two"]),
+            body(questions={}),
+            [],
+            *(
+                body(questions={"q": dict(question, **kw)})
+                for kw in (
+                    {"instructions": " "},
+                    {"type": "score"},
+                    {"extra": True},
+                    {"criteria": {"": "a", "b": "b"}},
+                    {"criteria": {"a": "\t", "b": "b"}},
+                )
+            ),
+        ):
+            with self.assertRaises(Invalid):
+                validate(bad)
+
+    def test_bad_json(self):
+        for bad in (
+            b"[]",
+            b"\xff",
+            b'{"q": {"id":1, "id":2}}',
+            b"{}",
+            b"null",
+            b'{"k": NaN}',
+            b'{"k":1e999}',
+            b'{"k":Infinity}',
+            rb'{"k":"\ud800"}',
+            b"[" * 1200,
+        ):
+            with self.assertRaises(Invalid):
+                validate(parse(bad))
+
+
+class Interface(unittest.TestCase):
+    def send(self, data, **kw):
+        model = Fixed()
+        out = io.StringIO()
+        code = cli.serve(model, io.BytesIO(data), out, **kw)
+        return code, [json.loads(line) for line in out.getvalue().splitlines()], model.records
+
+    def test_non_ascii_id_on_ascii_stdout(self):
+        raw = io.BytesIO()
+        output = io.TextIOWrapper(raw, encoding="ascii")
+        record = body(id="受付番号 〇")
+        self.assertEqual(cli.serve(Fixed(), io.BytesIO(encode(record)), output), 0)
+        (line,) = raw.getvalue().decode("utf-8").splitlines()
+        self.assertEqual(json.loads(line)["id"], record["id"])
+
+    def test_tracking_excluded_and_raw_threshold(self):
+        record = body(id="a")
+        del record["model"]
+        code, (a, b), records = self.send(encode(record) + encode(body(id="b")))
+        self.assertEqual(code, 0)
+        self.assertEqual(records, [body(), body()])
+        self.assertEqual((a.pop("id"), b.pop("id")), ("a", "b"))
+        self.assertEqual(a, b)
+        self.assertLess(a["raw"]["q"]["0"], 0.9)
+        self.assertEqual(a["answers"]["q"]["confidence"], 0.9)
+
+    def test_line_limits_and_drain(self):
+        valid = encode(body())
+        exact = b" " * (LINE_LIMIT + 1 - len(valid)) + valid
+        code, rows, records = self.send(exact[1:] + exact + b" " + exact + b" " * 100000 + exact + valid)
+        self.assertEqual(code, 2)
+        self.assertEqual(len(records), 3)
+        self.assertEqual(rows[2:4], [{"error": "line_too_long", "line": i} for i in (3, 4)])
+        self.assertEqual(rows[0], rows[-1])
+
+    def test_id_limits_and_no_input_in_errors(self):
+        prefix = b"\xff\nnot-private-record\n" + b"".join(
+            encode(body(id=key)) for key in ("", "\t", 7, None, "x" * 129)
+        )
+        code, rows, records = self.send(prefix + encode(body(id="x" * 128)))
+        self.assertEqual(code, 2)
+        self.assertEqual(len(records), 1)
+        self.assertEqual([r["line"] for r in rows[:-1]], list(range(1, 8)))
+        self.assertNotIn("private", str(rows))
+
+    def test_single_file_image(self):
+        red = HERE / "examples/red.png"
+        self.assertEqual(self.send(encode(body(images=[])), single=True, image=red)[0], 2)
+        self.assertEqual(self.send(encode(body()) * 2, single=True)[0], 2)
+        file = self.send(encode(body()), single=True, image=red)
+        inline = self.send(encode(body(images=[image_url(red)])))
+        self.assertEqual(file, inline)
+        self.assertEqual(file[0], 0)
+
+    def test_fatal_stops_and_redacts(self):
+        stream = io.BytesIO(encode(body()) * 2)
+        model = Fixed()
+        with patch.object(model, "classify", side_effect=RuntimeError("private")):
+            with self.assertRaises(RuntimeError):
+                cli.serve(model, stream, io.StringIO())
+            self.assertEqual(stream.read(), encode(body()))
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            redirect_stdout(out),
+            redirect_stderr(err),
+            patch.object(cli, "run", side_effect=RuntimeError("private")),
+        ):
+            self.assertEqual(cli.main(["decide", "--source", "."]), 1)
+        self.assertFalse(out.getvalue())
+        self.assertNotIn("private", err.getvalue())
+        self.assertIn("failed", err.getvalue())
+
+    def test_image_requires_file(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+            cli.main(["decide", "--source", ".", "--image", "test"])
+        self.assertEqual(failure.exception.code, 2)
+
+
+class Images(unittest.TestCase):
+    def test_exif_and_rgb(self):
+        orientation = Image.Exif()
+        orientation[274] = 6
+        im = read_image(picture((96, 64), "JPEG", exif=orientation))
+        self.assertEqual((im.size, im.mode), ((64, 96), "RGB"))
+
+    def test_resize_and_ratio(self):
+        for size in ((1, 1), (200, 1), (1, 200), (4096, 300), (256, 256)):
+            h, w = grid(read_image(picture(size)))
+            self.assertTrue(1 <= h * w <= 384)
+        self.assertEqual(grid(read_image(picture((256, 256)))), (8, 8))
+        with self.assertRaises(Invalid):
+            read_image(picture((201, 1)))
+
+    def test_pixel_limit(self):
+        self.assertEqual(read_image(picture((6000, 4000))).size, (6000, 4000))
+        with self.assertRaises(Invalid):
+            read_image(picture((6001, 4000)))
+
+    def test_size_limit(self):
+        raw = (HERE / "examples/red.png").read_bytes()
+        exact = raw.ljust(IMAGE_LIMIT, b"\0")
+        self.assertEqual(read_image(uri(exact)).size, (256, 256))
+        with self.assertRaises(Invalid):
+            read_image(uri(exact + b"x"))
+
+    def test_wrong_mime_animation_and_corruption(self):
+        raw = (HERE / "examples/red.png").read_bytes()
+        animated = picture(save_all=True, append_images=[Image.new("L", (10, 10), 255)])
+        for bad in (
+            animated,
+            uri(raw, "JPEG"),
+            uri(raw[:40]),
+            uri(b"broken"),
+            MIME["PNG"] + "???",
+            "https://example.invalid/",
+            "file.png",
+            {},
+            42,
+        ):
+            with self.assertRaises(Invalid):
+                read_image(bad)

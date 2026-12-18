@@ -1,0 +1,2 @@
+# Preserve the verified upstream license, including its CRLF line endings.
+LICENSES/clef-2-LICENSE.txt -text whitespace=cr-at-eol

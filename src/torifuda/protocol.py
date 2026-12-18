@@ -1,0 +1,191 @@
+"""One text or image choice. Input failures must leave the model usable."""
+
+import base64
+import binascii
+import io
+import json
+import math
+import struct
+import warnings
+import zlib
+
+from PIL import Image, ImageOps
+
+from .verify import PINS
+
+MODEL = PINS["model"]
+LINE_LIMIT = 16 << 20
+IMAGE_LIMIT = 10 << 20
+PIXELS = 24_000_000
+CONTEXT = 4096
+BUDGET = 384
+MIME = {"PNG": "data:image/png;base64,", "JPEG": "data:image/jpeg;base64,"}
+
+
+class Invalid(ValueError):
+    """Only static error codes cross the CLI boundary."""
+
+
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise Invalid("duplicate_key")
+    return result
+
+
+def nonfinite(_):
+    raise Invalid("invalid_json")
+
+
+def parse(data):
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=nonfinite)
+        json.dumps(obj, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except Invalid:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise Invalid("invalid_json") from exc
+    if not isinstance(obj, dict):
+        raise Invalid("invalid_request")
+    return obj
+
+
+def nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate(request):
+    if (
+        not isinstance(request, dict)
+        or request.keys() - {"model", "state", "questions", "images"}
+        or request.get("model") != MODEL
+        or not isinstance(request.get("state"), str)
+    ):
+        raise Invalid("invalid_request")
+    questions = request.get("questions")
+    if not isinstance(questions, dict) or len(questions) != 1:
+        raise Invalid("invalid_question")
+    ((name, question),) = questions.items()
+    if (
+        not nonblank(name)
+        or not isinstance(question, dict)
+        or set(question) != {"type", "instructions", "criteria"}
+        or question["type"] != "choice"
+        or not nonblank(question["instructions"])
+    ):
+        raise Invalid("invalid_question")
+    choices = question["criteria"]
+    if (
+        not isinstance(choices, dict)
+        or not 2 <= len(choices) <= 8
+        or not all(nonblank(k) and nonblank(v) for k, v in choices.items())
+    ):
+        raise Invalid("invalid_choices")
+    images = request.get("images", [])
+    if not isinstance(images, list) or len(images) > 1:
+        raise Invalid("invalid_images")
+    return name, choices
+
+
+def image_url(path):
+    try:
+        if not path.is_file() or path.stat().st_size > IMAGE_LIMIT:
+            raise Invalid("invalid_image_file")
+        with path.open("rb") as stream:
+            data = stream.read(IMAGE_LIMIT + 1)
+    except OSError as exc:
+        raise Invalid("invalid_image_file") from exc
+    if len(data) > IMAGE_LIMIT:
+        raise Invalid("image_too_large")
+    for fmt, magic in (("PNG", b"\x89PNG\r\n\x1a\n"), ("JPEG", b"\xff\xd8")):
+        if data.startswith(magic):
+            return MIME[fmt] + base64.b64encode(data).decode("ascii")
+    raise Invalid("invalid_image")
+
+
+def read_image(uri):
+    if not isinstance(uri, str):
+        raise Invalid("invalid_image")
+    for fmt, prefix in MIME.items():
+        if uri.startswith(prefix):
+            break
+    else:
+        raise Invalid("invalid_image")
+    payload = uri[len(prefix) :]
+    if len(payload) > 4 * ((IMAGE_LIMIT + 2) // 3):
+        raise Invalid("image_too_large")
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise Invalid("invalid_image") from exc
+    if len(data) > IMAGE_LIMIT:
+        raise Invalid("image_too_large")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with Image.open(io.BytesIO(data), formats=[fmt]) as image:
+                if image.format != fmt or getattr(image, "n_frames", 1) != 1 or "loop" in image.info:
+                    raise Invalid("invalid_image")
+                if image.width * image.height > PIXELS or max(image.size) > 200 * min(image.size):
+                    raise Invalid("image_dimensions")
+                image.verify()
+            with Image.open(io.BytesIO(data), formats=[fmt]) as image:
+                return ImageOps.exif_transpose(image).convert("RGB")
+    except Invalid:
+        raise
+    except (
+        OSError,
+        SyntaxError,
+        ValueError,
+        TypeError,
+        IndexError,
+        KeyError,
+        ArithmeticError,
+        struct.error,
+        zlib.error,
+        Warning,
+        Image.DecompressionBombError,
+    ) as exc:
+        raise Invalid("invalid_image") from exc
+
+
+def grid(image, budget=BUDGET):
+    # Preserve the 32-pixel merge grid and round down when shrinking.
+    w, h = image.size
+    nw, nh = max(1, round(w / 32)), max(1, round(h / 32))
+    if nw * nh > budget:
+        factor = math.sqrt(budget / (h * w))
+        nh, nw = max(1, int(h * factor)), max(1, int(w * factor))
+    elif nw * nh < 64:
+        factor = math.sqrt(64 / (h * w))
+        nh, nw = math.ceil(h * factor), math.ceil(w * factor)
+    while nh * nw > budget:
+        if nh >= nw:
+            nh -= 1
+        else:
+            nw -= 1
+    return nh, nw
+
+
+def result(request, question_id, raw, tokens, cells):
+    name, choices = validate(request)
+    if (
+        name != question_id
+        or list(raw) != sorted(choices)
+        or not all(math.isfinite(p) and 0 <= p <= 1 for p in raw.values())
+        or abs(math.fsum(raw.values()) - 1) > 1e-6
+        or not 0 <= cells <= BUDGET
+        or not cells < tokens <= CONTEXT
+        or bool(cells) != bool(request.get("images"))
+    ):
+        raise RuntimeError("Unexpected decision output")
+    # Encoding sorts IDs. Only a true tie is broken by the supplied order.
+    winner = max(choices, key=raw.__getitem__)
+    answer = {
+        "type": "choice",
+        "choice": winner,
+        "confidence": round(raw[winner], 4),
+        "probabilities": {key: round(raw[key], 4) for key in choices},
+    }
+    usage = {"input_tokens": tokens, "image_tokens": cells, "output_tokens": 0}
+    return {"model": MODEL, "answers": {name: answer}, "usage": usage}

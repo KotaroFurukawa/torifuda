@@ -1,0 +1,528 @@
+"""Exercise real classifier ownership and bindings without a model or CUDA."""
+
+import importlib
+import io
+import os
+import sys
+import threading
+import unittest
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+import torifuda
+from torifuda import cli
+
+
+class Resource:
+    pass
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.root = Path(tmp)
+        (self.root / "joint_head_config.json").write_text("{}")
+        modules = {
+            name: MagicMock()
+            for name in (
+                "torch",
+                "torch.nn",
+                "torch.nn.functional",
+                "safetensors",
+                "safetensors.torch",
+                "tiktoken",
+                "numpy",
+            )
+        }
+        self.enterContext(patch.dict(vars(torifuda)))
+        self.enterContext(patch.dict(sys.modules, modules))
+        runtime = self.runtime = importlib.import_module("torifuda.runtime")
+        kernels = importlib.import_module("torifuda.kernels")
+        self.enterContext(patch.multiple(runtime, _STREAMS=None, _RESTART=False))
+        self.events = []
+        self.failures = {}
+        self.refs = []
+        self.pools = []
+        test = self
+
+        def track(obj):
+            test.refs.append(weakref.ref(obj))
+            return obj
+
+        class Files:
+            def __init__(self, root):
+                self.dense = track(Resource())
+                test.step("files")
+
+            def warm(self):
+                test.step("warm")
+
+        def read_head(path, *, device):
+            test.assertEqual(path, test.root / "joint_head.safetensors")
+            test.assertEqual(device, "cuda")
+            state = {"weight": track(Resource())}
+            test.step("read head")
+            return state
+
+        class Head:
+            def load_state_dict(self, state, *, strict, assign):
+                test.assertIs(strict, True)
+                test.assertIs(assign, True)
+                self.weight = state["weight"]
+                test.step("assign head")
+
+            def to(self, **kwargs):
+                test.step("head")
+                return self
+
+            def eval(self):
+                return self
+
+            def requires_grad_(self, enabled):
+                return self
+
+        class Pool(ThreadPoolExecutor):
+            def __init__(self, **kwargs):
+                self.label = "cpu" if test.pools else "gather"
+                test.step("start " + self.label)
+                super().__init__(**kwargs)
+                test.pools.append(self)
+
+            def shutdown(self, *args, **kwargs):
+                super().shutdown(*args, **kwargs)
+                test.step(self.label)
+
+        class Experts:
+            def __init__(self, files, kernels, pool, copy_stream):
+                self.copy = copy_stream
+                self.cache = track(Resource())
+                self.files = files
+                test.step("experts")
+
+        def infer(model, *args):
+            data = track(Resource())
+            test.step("infer")
+            return {"ok": bool(data)}, {}
+
+        @contextmanager
+        def stream(value):
+            try:
+                yield
+            finally:
+                test.step("leave stream")
+
+        self.gpu = Mock()
+        self.gpu.clef_init_v2.side_effect = lambda *_: self.step("init")
+        self.gpu.clef_close.side_effect = lambda: self.step("close")
+        self.enterContext(patch.object(kernels, "load", return_value=(self.gpu, Mock())))
+        self.enterContext(
+            patch.multiple(
+                runtime,
+                check_cpu=lambda: None,
+                check_gpu=lambda _: None,
+                authorize=lambda *_: self.root,
+                load_schema=lambda _: SimpleNamespace(JointSchemaHead=Head),
+                load_file=read_head,
+                ModelFiles=Files,
+                Experts=Experts,
+                ThreadPoolExecutor=Pool,
+                inputs=SimpleNamespace(Processor=lambda _: None, encode=lambda *_: (None, [], [])),
+            )
+        )
+        self.enterContext(patch.object(runtime._Classifier, "infer", infer))
+        runtime.torch.get_default_dtype.return_value = runtime.torch.float32
+        runtime.torch.empty.return_value.device.type = "cpu"
+        runtime.torch.is_autocast_enabled.return_value = False
+        cuda = runtime.torch.cuda
+        cuda.Stream = Resource
+        cuda.stream = stream
+        cuda.synchronize = lambda: self.step("sync")
+        cuda.empty_cache = self.empty_cache
+        self.live_at_clear = []
+        self.addCleanup(lambda: self.assertFalse(runtime._OWNER.locked()))
+
+    def step(self, name):
+        self.events.append(name)
+        fault = self.failures.get(name)
+        if isinstance(fault, BaseException):
+            raise fault
+        return fault
+
+    def empty_cache(self):
+        if not self.runtime._OWNER.locked():
+            self.fail("released owner before clearing cache")
+        self.live_at_clear.append(sum(ref() is not None for ref in self.refs))
+        self.step("clear")
+
+    def session(self):
+        return self.runtime.classifier(self.root, warm=True)
+
+    def check_released(self):
+        self.assertFalse(self.runtime._OWNER.locked())
+        self.assertEqual(self.live_at_clear, [0])
+        self.assertEqual(self.events[-1], "clear")
+        for pool in self.pools:
+            with self.assertRaises(RuntimeError):
+                pool.submit(lambda: None)
+
+    def test_rejects_outer_torch_settings_before_init_and_each_decision(self):
+        torch = self.runtime.torch
+
+        def unsupported():
+            return [
+                patch.object(torch, "get_default_dtype", return_value=torch.float16),
+                patch.object(torch.empty.return_value.device, "type", "meta"),
+                patch.object(torch, "is_autocast_enabled", side_effect=lambda device: device == "cuda"),
+                patch.object(torch, "is_autocast_enabled", side_effect=lambda device: device == "cpu"),
+            ]
+
+        with patch.object(self.runtime.kernels, "load", wraps=self.runtime.kernels.load) as load:
+            for context in unsupported():
+                with context, self.assertRaisesRegex(self.runtime.SetupError, "PyTorch"), self.session():
+                    self.fail("unexpected startup")
+            load.assert_not_called()
+            self.assertIsNone(self.runtime._STREAMS)
+        with self.session() as model:
+            for context in unsupported():
+                with context, self.assertRaisesRegex(self.runtime.SetupError, "PyTorch"):
+                    model.decide({})
+            self.assertNotIn("infer", self.events)
+            self.assertTrue(model.decide({})["ok"])
+        self.check_released()
+
+    def test_partial_pair_and_reuse_after_interruption(self):
+        one, compute, copy = Resource(), Resource(), Resource()
+        primary = KeyboardInterrupt("second stream")
+        with patch.object(
+            self.runtime.torch.cuda, "Stream", side_effect=[one, primary, compute, copy]
+        ) as create:
+            with self.assertRaises(KeyboardInterrupt) as interrupted, self.session():
+                self.fail("partial pair")
+            self.assertIs(interrupted.exception, primary)
+            self.assertIsNone(self.runtime._STREAMS)
+            self.assertNotIn("files", self.events)
+            with self.session() as model:
+                self.assertIs(model.stream, compute)
+                self.assertIs(model.experts.copy, copy)
+            self.failures["files"] = KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt), self.session():
+                self.fail("interrupted model load")
+            self.failures.clear()
+            with self.session() as retry:
+                self.assertIs(retry.stream, compute)
+                self.assertIs(retry.experts.copy, copy)
+            self.assertEqual(create.call_count, 4)
+        self.assertFalse(any(ref() is not None for ref in self.refs))
+
+    def test_duplicate_stream_from_shared_pool(self):
+        with (
+            patch.object(self.runtime.torch.cuda, "Stream", return_value=Resource()),
+            self.assertRaisesRegex(self.runtime.SetupError, "distinct"),
+            self.session(),
+        ):
+            self.fail("duplicate stream")
+        self.assertIsNone(self.runtime._STREAMS)
+        with self.session() as retry:
+            self.assertIsNot(retry.stream, retry.experts.copy)
+
+    def test_serial_owners_on_different_threads(self):
+        def other():
+            with self.session() as model:
+                return model.stream, model.experts.copy
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.session() as model:
+                pair = model.stream, model.experts.copy
+                with self.assertRaisesRegex(self.runtime.SetupError, "Only one"):
+                    pool.submit(other).result()
+                self.assertTrue(pool.submit(model.decide, {}).result()["ok"])
+            self.assertEqual(pair, pool.submit(other).result())
+
+    def assert_restart_required(self):
+        self.assertIsNone(self.runtime._STREAMS)
+        with patch.object(self.runtime, "check_gpu") as check:
+            with self.assertRaisesRegex(self.runtime.SetupError, "Restart"), self.session():
+                self.fail("unsafe retry")
+            check.assert_not_called()
+
+    def test_unknown_cleanup_blocks_even_with_primary(self):
+        for stage in ("sync", "close", "cpu", "gather", "clear", "leave stream"):
+            with self.subTest(stage=stage), patch.object(self.runtime, "_RESTART", False):
+                self.pools.clear()
+                self.failures = {}
+                first = ValueError("inference")
+                try:
+                    with self.session() as model:
+                        self.failures = {"infer": first, stage: RuntimeError("private")}
+                        model.decide({})
+                except ValueError as exc:
+                    self.assertIs(exc, first)
+                    self.assertTrue(any("cleanup failed" in n for n in first.__notes__))
+                else:
+                    self.fail("lost primary")
+                self.assert_restart_required()
+
+    def test_unconfirmed_initialization_and_rollback(self):
+        for failure in (KeyboardInterrupt(), b"attention: error / cleanup free: failed"):
+            with self.subTest(failure=failure), patch.object(self.runtime, "_RESTART", False):
+                self.failures = {"init": failure}
+                with self.assertRaises((KeyboardInterrupt, RuntimeError)), self.session():
+                    self.fail("unknown native state")
+                self.assert_restart_required()
+        self.failures = {"init": b"attention: allocation failed"}
+        with self.assertRaisesRegex(RuntimeError, "allocation failed"), self.session():
+            self.fail("failed initialization")
+        self.failures.clear()
+        with self.session():
+            pass
+
+    def test_raised_after_returned_native_success(self):
+        checked = self.runtime.Kernels.checked
+        for operation in ("init_v2", "close"):
+            self.events.clear()
+            error = KeyboardInterrupt(operation)
+
+            def after(k, name, *args, operation=operation, error=error):
+                checked(k, name, *args)
+                if name == operation:
+                    raise error
+
+            with (
+                patch.object(self.runtime.Kernels, "checked", after),
+                self.assertRaises(KeyboardInterrupt) as caught,
+                self.session(),
+            ):
+                pass
+            self.assertIs(caught.exception, error)
+            self.assertEqual(self.events.count("close"), 1)
+            with self.session() as retry:
+                self.assertTrue(retry.decide({})["ok"])
+
+    def test_owner_and_normal_exit(self):
+        with self.session() as model:
+            with self.assertRaises(self.runtime.SetupError), self.session():
+                self.fail("duplicate owner")
+            self.assertEqual(model.decide({}), {"ok": True})
+            self.assertNotIn("close", self.events)
+        self.assertEqual(self.events[-5:], ["cpu", "gather", "sync", "close", "clear"])
+        self.check_released()
+        self.assertFalse(model.active)
+        for name in ("files", "w", "head", "experts", "executor", "k", "stream"):
+            self.assertIsNone(getattr(model, name), name)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            model.decide({})
+
+    def test_environment_on_each_open_and_before_prefill(self):
+        key = "STRATA_Q4_NO_CHUNK"
+        with patch.dict(os.environ, {key: ""}), patch.object(self.runtime, "authorize") as authorize:
+            with self.assertRaisesRegex(self.runtime.SetupError, key), self.session():
+                self.fail("invalid environment")
+            authorize.assert_not_called()
+            self.assertEqual(self.events, [])
+        with self.session() as model:
+            with patch.dict(os.environ, {key: "0"}), self.assertRaisesRegex(self.runtime.SetupError, key):
+                model.decide({})
+            self.assertNotIn("infer", self.events)
+            self.assertEqual(model.decide({}), {"ok": True})
+        with (
+            patch.dict(os.environ, {key: "1"}),
+            self.assertRaisesRegex(self.runtime.SetupError, key),
+            self.session(),
+        ):
+            self.fail("changed environment")
+        with self.session() as model:
+            self.assertEqual(model.decide({}), {"ok": True})
+
+    def test_bad_native_record_before_weights_and_init(self):
+        error = self.runtime.SetupError("stale")
+        with (
+            patch.object(self.runtime.kernels, "load", side_effect=error),
+            self.assertRaisesRegex(self.runtime.SetupError, "stale"),
+            self.session(),
+        ):
+            self.fail("bad build")
+        self.assertNotIn("files", self.events)
+        self.assertNotIn("init", self.events)
+        self.check_released()
+
+    def test_interrupt_with_device_weights_then_reopen(self):
+        held = []
+        for stage in ("read head", "assign head"):
+            with self.subTest(stage=stage):
+                self.live_at_clear.clear()
+                self.events.clear()
+                primary = KeyboardInterrupt()
+                self.failures = {stage: primary}
+                try:
+                    with self.session():
+                        self.fail("yielded a partial model")
+                except KeyboardInterrupt as exc:
+                    self.assertIs(exc, primary)
+                    held.append(exc)
+                self.check_released()
+                self.assertNotIn("init", self.events)
+                self.assertNotIn("close", self.events)
+                self.assertLess(self.events.index("sync"), self.events.index("clear"))
+        self.failures.clear()
+        with self.session():
+            self.assertEqual(len(held), 2)
+        self.assertEqual(self.live_at_clear, [0, 0])
+
+    def test_partial_construction(self):
+        for stage in ("files", "head", "init", "start gather", "start cpu", "experts", "sync", "warm"):
+            with self.subTest(stage=stage), patch.object(self.runtime, "_RESTART", False):
+                self.events.clear()
+                self.pools.clear()
+                self.live_at_clear.clear()
+                primary = ValueError(stage)
+                self.failures = {stage: primary}
+                try:
+                    with self.session():
+                        self.fail("yielded a partial model")
+                except ValueError as exc:
+                    self.assertIs(exc, primary)
+                self.check_released()
+                self.assertEqual(self.events.count("close"), int(stage not in ("files", "head", "init")))
+                self.assertEqual(self.events.count("cpu") + self.events.count("gather"), len(self.pools))
+
+    def test_failed_native_init_does_not_close_another_owner(self):
+        self.failures["init"] = b"invalid mixer capacity"
+        with self.assertRaisesRegex(RuntimeError, "init_v2"), self.session():
+            self.fail("opened despite failed initialization")
+        self.assertNotIn("close", self.events)
+        self.check_released()
+
+    def test_inference_error_and_retry_while_holding_exception(self):
+        primary = ValueError("primary")
+        self.failures["infer"] = primary
+        try:
+            with self.session() as model:
+                model.decide({})
+        except ValueError as exc:
+            self.assertIs(exc, primary)
+            self.assertFalse(model.active)
+            self.check_released()
+            self.failures.clear()
+            with self.session() as retry:
+                self.assertTrue(retry.decide({})["ok"])
+        else:
+            self.fail("missing primary failure")
+        self.assertEqual(self.live_at_clear, [0, 0])
+
+    def test_close_only(self):
+        self.failures["close"] = b"failed"
+        with self.assertRaisesRegex(RuntimeError, "close failed"), self.session():
+            pass
+        self.check_released()
+        self.assert_restart_required()
+
+    def test_cache_error_alone_fails_the_context(self):
+        self.failures["clear"] = MemoryError("clear")
+        with self.assertRaises(MemoryError), self.session():
+            pass
+        self.check_released()
+
+    def test_warm_and_close_fail(self):
+        primary = ValueError("warm")
+        self.failures = {"warm": primary, "close": b"private"}
+        with self.assertRaises(ValueError) as caught, self.session():
+            self.fail("yielded a partial model")
+        self.assertIs(caught.exception, primary)
+        self.assertIn("close", str(primary.__notes__))
+        self.check_released()
+
+    def test_cli_shows_only_safe_cleanup_notes(self):
+        def run(args):
+            with self.session() as model:
+                model.decide({"state": "private"})
+
+        primary = ValueError("private")
+        primary.add_note("private")
+        self.failures = {"infer": primary, "close": b"private", "clear": RuntimeError("private")}
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(cli, "run", run), redirect_stderr(err), redirect_stdout(out):
+            self.assertEqual(cli.main(["decide", "--source", "."]), 1)
+        self.assertFalse(out.getvalue())
+        self.assertNotIn("private", err.getvalue())
+        for detail in ("ValueError", "native close", "empty cache"):
+            self.assertIn(detail, err.getvalue())
+        self.check_released()
+
+    def test_cli_preserves_errors_with_non_list_notes(self):
+        def run(args):
+            with self.session():
+                raise primary
+
+        self.failures["close"] = b"private"
+        for notes in (None, 17):
+            with self.subTest(notes=notes), patch.object(self.runtime, "_RESTART", False):
+                primary = ValueError("private-test")
+                primary.__notes__ = notes
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(cli, "run", run), redirect_stderr(err), redirect_stdout(out):
+                    self.assertEqual(cli.main(["decide", "--source", "."]), 1)
+                self.assertFalse(out.getvalue())
+                self.assertIn("ValueError", err.getvalue())
+                self.assertNotIn("private", err.getvalue())
+                self.assertIs(primary.__notes__, notes)
+                self.assertFalse(self.runtime._OWNER.locked())
+        self.assertEqual(self.live_at_clear, [0, 0])
+
+    def test_primary_and_multiple_cleanup_errors(self):
+        primary = ValueError("primary")
+        self.failures = {"infer": primary, "close": b"private"}
+        for name in ("cpu", "gather", "clear"):
+            self.failures[name] = RuntimeError("private")
+        try:
+            with self.session() as model:
+                self.failures["sync"] = RuntimeError("private")
+                model.decide({"state": "private"})
+        except ValueError as exc:
+            self.assertIs(exc, primary)
+            notes = " ".join(exc.__notes__).lower()
+            self.assertNotIn("private", notes)
+            for label in ("cpu", "gather", "sync", "close", "cache"):
+                self.assertIn(label, notes)
+        else:
+            self.fail("lost inference failure")
+        self.assertEqual(self.events[-5:], ["cpu", "gather", "sync", "close", "clear"])
+        self.check_released()
+
+    def test_first_cleanup_error_wins(self):
+        primary = RuntimeError("pool")
+        self.failures = {"cpu": primary, "close": b"private", "clear": ValueError("private")}
+        with self.assertRaises(RuntimeError) as caught, self.session():
+            pass
+        self.assertIs(caught.exception, primary)
+        self.assertEqual(len(primary.__notes__), 3)
+        self.check_released()
+
+    def test_stream_exit_during_inference(self):
+        primary = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt) as caught, self.session() as model:
+            self.failures = {"infer": primary, "leave stream": RuntimeError("private")}
+            model.decide({})
+        self.assertIs(caught.exception, primary)
+        self.assertIn("stream", str(primary.__notes__))
+        self.assertNotIn("private", str(primary.__notes__))
+        self.check_released()
+
+    def test_caught_inference_failure_drains_workers_before_free(self):
+        pending = threading.Event()
+        with self.session() as model:
+            self.failures["infer"] = RuntimeError("inference")
+            model.executor.submit(lambda: (pending.wait(timeout=5), self.step("worker")))
+            try:
+                with self.assertRaisesRegex(RuntimeError, "inference"):
+                    model.decide({})
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    model.decide({})
+            finally:
+                pending.set()
+        self.assertLess(self.events.index("worker"), self.events.index("close"))
+        self.check_released()

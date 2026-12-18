@@ -1,0 +1,257 @@
+# Torifuda（取り札）
+
+Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with Strata’s Qwen4 kernels.
+
+English · [日本語](README.ja.md)
+
+**0.1.0, local development version.** Supply a question, text, two to eight possible answers and optionally one still image. Torifuda selects one answer and returns the probability of each option. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
+
+## Before downloading weights
+
+| Requirement | Tested configuration and limits |
+|---|---|
+| System | Linux x86-64, Xeon Silver 4108, Skylake AVX-512 instructions enabled by the OS. About 93 GiB of RAM on the test machine. Minimum RAM is unknown. |
+| GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup checks for 11 GiB free as a precaution. Leave the GPU idle. |
+| Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
+| Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
+| Scope | A single `choice` question per request. No AVX2-only mode, Q4/Q8 weights, video, multiple images, batching, text generation or HTTP service. |
+
+The classifier uses local files and CPU memory. Keep the BF16 release available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
+
+## Get the source
+
+Choose one route. If you followed the release announcement and already have Torifuda and Strata, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
+
+### From `torifuda.tar`
+
+Check the SHA-256 and commit against the release announcement. In a directory where `torifuda-0.1.0` does not already exist, run `tar -xkf torifuda.tar`. All files, including `STRATA_REVISION`, go into **`torifuda-0.1.0/`**. Run `cd ./torifuda-0.1.0` to enter it.
+
+The archive omits the Strata sources. To get the pinned revision in a new sibling directory, run the following from the extracted Torifuda directory. Continue to [Build Torifuda](#build-torifuda) once the checkout succeeds.
+
+```bash
+(
+  set -euo pipefail
+  mkdir ../Strata
+  git clone --no-checkout https://github.com/Niko1221/Strata.git ../Strata
+  git -C ../Strata checkout --detach "$(cat STRATA_REVISION)"
+)
+```
+
+### From Git
+
+Set `TORIFUDA_REPO` to the URL or path of your Torifuda Git repository. Run from a fresh directory in Bash. Use a trusted checkout. A plain ZIP lacks the Git reference needed for this build.
+
+```bash
+git clone --recurse-submodules "$TORIFUDA_REPO" torifuda
+cd ./torifuda
+git submodule status -- third_party/strata
+git rev-parse HEAD:third_party/strata
+git -C third_party/strata rev-parse HEAD 'HEAD^{tree}'
+```
+
+For an existing clone without submodules, or after changing versions, preserve local changes and run `git submodule update --init --recursive` in the clean clone. Avoid `--remote`.
+
+## Build Torifuda
+
+The official [Strata checkout](https://github.com/Niko1221/Strata/tree/7db50583baa0cb355bcb156cd51651260c771546) must match the Git entry `7db50583baa0cb355bcb156cd51651260c771546` (tree `48adcb9b3df1beb459c23b6779a2b9e830115020`). Before and after compilation the build checks Strata's tracked bytes, staged changes and extra files including ignored ones. It also fingerprints the files under Torifuda's `native/`, including CMake definitions and any local edits. Keep that directory for source files only. The recorded Torifuda HEAD identifies the base revision. The file hashes describe the actual inputs.
+
+Select NVIDIA's Linux x86-64 Toolkit 12.6.3. The compiler and key headers must match the official redistribution byte for byte. For a custom location use the following settings. Skip them if the correct nvcc is on `PATH` and no other CUDA selection is set.
+
+```bash
+export CUDAToolkit_ROOT=/path/to/cuda-12.6
+export CUDACXX="$CUDAToolkit_ROOT/bin/nvcc"
+```
+
+**Upgrading from a previous version** requires the sync and rebuild below in a clean shell, then a fresh inference process. Old `native.json` records are rejected. Both linking and execution use the `libcudart.so.12` supplied by the locked Torch dependency. Keep Toolkit libraries off `LD_LIBRARY_PATH` and remove overrides that preload another Runtime. The CUDA ceiling shown by the driver is separate from the selected Toolkit version.
+
+Run from the Torifuda root. The initial sync needs dependency access. Check the JSON from `doctor` for `build_errors` (tools) and `runtime_errors` (CPU, Torch, GPU and Runtime). Check free space on the model volume separately.
+
+```bash
+uv sync --locked
+uv run --frozen --offline torifuda doctor
+```
+
+For a **Git clone with its submodule**, run `uv run --frozen --offline torifuda build`.
+
+For **`torifuda.tar`**, use the sibling Strata checkout below. You can substitute the absolute path to another clean Git checkout of the same revision, even if a submodule is uninitialized. Git and Strata sources are only needed to build.
+
+```bash
+uv run --frozen --offline torifuda build --strata-source "$PWD/../Strata"
+```
+
+Leave the [Strata prefill switches](src/torifuda/system.py) unset for both build and inference. Even an empty `STRATA_Q4_NO_CHUNK` changes dispatch. Even an empty `STRATA_GDN_CHUNK_PROF` can mix timing lines into JSON Lines output for 64–127 token requests. Torifuda rejects these settings by name before loading the libraries, including `STRATA_Q4_PF_GDN_TC` and `STRATA_QSA_WARD_LSA`. It checks the native process environment without removing variables. Strata sets `STRATA_ROPE_TABLE=1` and supplies `STRATA_ATTN_DAILY` if absent. An existing conflicting RoPE setting is rejected before Strata can overwrite it. Both defaults allow reuse in the same process.
+
+If a setting is rejected, unset it before starting a fresh process. Some native decisions persist after the first call. Keep the environment stable while using Torifuda, including in other threads.
+
+### Rebuilding and running offline
+
+Each build uses a new directory under `build/`. Only a successful build replaces `build/native.json`. At load time Torifuda checks both library hashes, their embedded build IDs and API versions, and the required functions. It checks local native sources when present, and the Strata pin in a source archive or a checkout with Git available. Changes to documentation alone do not require a rebuild. For an old record, changed input or mismatched binary, rerun the build command and start a fresh process.
+
+The build checks CMake's selection, the headers in Ninja's dependency log, the actual linked file and ELF dependencies. Startup checks identity, mappings, the Runtime API version and symbol resolution. If multiple copies are detected, correct the environment and start a new process. After building, `.venv/bin/torifuda doctor --runtime-only` also checks the native libraries without requiring Git or the Toolkit.
+
+An isolated runtime can carry the matching Python package, `build/native.json` and both `.so` files under the recorded `build/<directory>/`, without Git, `native/` or Strata sources. Use trusted files. The checks detect inconsistent copies and stale builds. They do not authenticate a distribution.
+
+### Create a source archive from Git
+
+Run this in a synced Torifuda clone with a new output path. The helper packages the committed HEAD under `torifuda-<version>/` using the version in that commit’s `pyproject.toml`. It writes the Strata gitlink as a full commit ID followed by LF in `STRATA_REVISION`. A Git checkout takes its pin from HEAD even if a revision file is present.
+
+```bash
+(
+  set -euo pipefail
+  uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.1.0/STRATA_REVISION)
+)
+```
+
+## Prepare the original BF16 release
+
+Choose an absolute path for the [Cloudflare/clef-2 snapshot](https://huggingface.co/Cloudflare/clef-2/tree/0fe0dd34811ce7402715d7f37ea48ae3147394df). Read its terms and review [joint_schema_model.py](https://huggingface.co/Cloudflare/clef-2/blob/0fe0dd34811ce7402715d7f37ea48ae3147394df/joint_schema_model.py). Torifuda runs this Python file with your account's permissions for encoding and the decision head. A matching digest verifies identity. You must decide whether you trust that code.
+
+```bash
+CLEF2_SRC=/path/to/clef-2
+```
+
+If you have all 50 original files from that revision, reuse them. The directory and files must be real directories and regular files. For a cache with symlinks, materialize the pinned snapshot into a new directory with `cp -RL /path/to/snapshot "$CLEF2_SRC"` and budget another full copy. Keep the model directory outside the checkout. Only files in [pins.json](src/torifuda/pins.json) are required, including `.gitattributes` and the tokenizer. The base Qwen4 checkpoint lacks the decision head.
+
+For a new download with curl, use a **nonexistent** destination with an existing parent. This optional recipe reads the fixed file list. The hardware checks used an existing verified copy. The full download recipe has not been exercised end to end.
+
+```bash
+(
+  set -euo pipefail
+  rev=0fe0dd34811ce7402715d7f37ea48ae3147394df
+  mkdir "$CLEF2_SRC"
+  uv run --frozen --offline python -c 'import json
+for name, pin in json.load(open("src/torifuda/pins.json"))["files"].items():
+    print(name, pin["size"], pin["sha256"])' |
+  while read -r name size sha; do
+    target="$CLEF2_SRC/$name"
+    [[ ! -L "$target" && ! -L "$target.part" ]] || exit 1
+    if [[ -f "$target" && $(stat -c %s "$target") == "$size" ]] &&
+       printf '%s  %s\n' "$sha" "$target" | sha256sum --check --status; then
+      continue
+    fi
+    curl -q -fL --retry 3 "https://huggingface.co/Cloudflare/clef-2/resolve/$rev/$name" -o "$CLEF2_SRC/$name.part"
+    test "$(stat -c %s "$target.part")" = "$size"
+    printf '%s  %s\n' "$sha" "$target.part" | sha256sum --check --status
+    mv -T "$target.part" "$target"
+  done
+)
+```
+
+If interrupted, wait for the previous download to stop. Use only your own dedicated download directory. Rerun the block with the same destination, omitting just the `mkdir` line. It keeps files that match both the pinned size and SHA-256, and downloads missing or mismatched files again. It overwrites each unfinished `.part` from the beginning and moves it into place only after verification. Avoid shared directories or locations with unrelated data. Always finish with the full verification below.
+
+After review, run the following to verify every file's size and SHA-256 and record consent. This command does not execute the model.
+
+```bash
+uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-code
+```
+
+Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. Giving the flag to `decide` at first use also runs full verification. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
+
+Each startup compares revision, resolved path, device, inode, size and timestamps, then hashes the exact Python bytes it executes. Changes require a new verification. To rehash all weights, rerun `verify`. Leave the same cache location in use for inference.
+
+### Python startup
+
+Keep `uv sync --locked` for normal use. If you frequently start new processes, you can instead use `uv sync --locked --compile-bytecode`. This added about 111 MiB of bytecode at install time. Keeping one classifier open avoids repeated startup.
+
+These estimates come from an earlier development build, before we changed how the decision head is loaded. We have no break-even estimate for this revision. We tested four pairs of fresh, writable Python 3.12.3 environments on the machine above, alternating the order with cached dependencies and `--warm`. Including sync and doctor, precompilation added an estimated 1.07 s to the first text answer (median paired difference). We timed build and full verification once and used the same cost for both sides. On restart the first text answer arrived sooner in all four pairs. The median paired saving was only 9.9 ms, implying about 108 additional starts to recover the cost. The small sample and timing variation make that estimate uncertain.
+
+Torifuda executes the verified model source bytes directly. It ignores `.pyc` files in the model directory. Do not distribute generated caches.
+
+## Classify text and a still image
+
+Torifuda applies EXIF orientation and limits each image to 384 image tokens. Other clients may use a different orientation or resolution and return a different answer. Test any probability threshold on representative inputs.
+
+[example.json](example.json) asks whether a Japanese customer wants to return shoes, check delivery or place another order.
+
+```json
+{"model":"Cloudflare/clef-2","id":"sample-01","state":"届いた靴のサイズが合わず、返品を希望します。","questions":{"intent":{"type":"choice","instructions":"問い合わせの目的を選んでください。","criteria":{"return":"返品","delivery":"配送状況の確認","new":"新規注文"}}}}
+```
+
+```bash
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file example.json
+```
+
+The tested configuration returned the following line. The winning label is `return`. Compare unrounded `raw` values when applying a threshold.
+
+```json
+{"id": "sample-01", "model": "Cloudflare/clef-2", "answers": {"intent": {"type": "choice", "choice": "return", "confidence": 0.9962, "probabilities": {"return": 0.9962, "delivery": 0.0019, "new": 0.0019}}}, "usage": {"input_tokens": 158, "image_tokens": 0, "output_tokens": 0}, "raw": {"intent": {"delivery": 0.0018993173725903034, "new": 0.0019114612368866801, "return": 0.9961891770362854}}}
+```
+
+Keep [color.json](color.json) unchanged and switch only the example file. The question asks for the main color.
+
+```json
+{"model":"Cloudflare/clef-2","state":"","questions":{"color":{"type":"choice","instructions":"画像の主な色を選んでください。","criteria":{"red":"赤","blue":"青"}}}}
+```
+
+```bash
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file color.json --image examples/red.png
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file color.json --image examples/blue.png
+```
+
+The 256×256 red and blue squares gave `red` (0.9980415105819702) and `blue` (0.9972712397575378). Both used 193 tokens including 64 image tokens. File and data URL inputs agreed. These are functional checks on simple examples.
+
+## Process one request at a time
+
+```bash
+uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --warm
+```
+
+Omit `--file` to keep the model loaded. `--warm` optionally prefetches expert pages. Write one UTF-8 JSON object plus LF to standard input, flush and read one JSON line from standard output. Match `id` if present. Read standard error separately for startup diagnostics (`ready` and library paths). Close standard input to finish. Treat a missing response as failure.
+
+- The CLI defaults `model` to `Cloudflare/clef-2`. `state` is a required string and may be empty. The optional tracking `id` is a printable string of 1–128 characters and stays outside the model. The question name, instructions, option IDs and descriptions must be nonblank strings. Duplicate keys, unknown fields, arrays of requests, nonfinite numbers and reserved tokens in model inputs are rejected.
+- For `--file`, pass `--image` or include `images` in JSON. Never combine them. For JSON Lines, omit `images`, use `[]` or send one string in the array starting with `data:image/png;base64,` or `data:image/jpeg;base64,` followed by the Base64 payload. JSON cannot request local paths or network URLs.
+- The limits are 16 MiB of JSON before LF, 10 MiB per decoded image file, 24 million pixels and 200:1 aspect ratio in either direction. Only still PNG/JPEG files matching their declared format are supported. Images are EXIF-oriented, converted to RGB and resized with bicubic interpolation to a 32-pixel grid. Up to 384 image tokens count toward the 4,096-token total including question and options. Overlong requests are rejected without truncation.
+- The encoder sorts option IDs. The largest full-precision probability wins, with input order breaking exact ties. `answers` gives `confidence` and `probabilities` rounded to four decimal places. `raw` contains all unrounded probabilities. `usage.input_tokens` includes `image_tokens` and `output_tokens` is zero.
+- Invalid rows return a fixed error code and a one-based line number, plus a validated `id` when available. The reader drains oversized rows and continues. For example, a repeated key on the second line produces this response.
+
+```json
+{"error":"duplicate_key","line":2}
+```
+
+| Exit | Meaning |
+|---|---|
+| 0 | All requests succeeded. |
+| 1 | Setup, verification, inference or shutdown failed. Processing stops. |
+| 2 | At least one invalid request, or a command-line usage error. |
+
+The Python entry point is `with classifier(Path(source)) as model:` using `torifuda.runtime.classifier`. Call `model.decide(request)` with explicit `model`, `state`, `questions` and optional `images`. It returns `model`, `answers` and `usage`. Tracking and raw probabilities belong to the CLI. Use one classifier per process and close it after use.
+
+Keep PyTorch defaults at float32 on CPU. Open the classifier and call it outside CPU and CUDA autocast. Torifuda checks these settings at startup and before each decision. Exit any outer autocast or device context and restore the defaults before retrying. Do not change process-wide defaults during a call.
+
+For repeated text and image decisions, keep one classifier open. Open it, make all decisions and close it on the same long-lived thread. If requests arrive on different threads, queue them for one dedicated worker or use a single CLI process with JSON Lines. Always serialize calls. Use a dedicated GPU and avoid starting unrelated CUDA work during a decision.
+
+After a clean exit, reopening reuses the compute and transfer streams with fresh weights and decision caches. Reopening for every request can grow host memory usage. Rotating among live threads can retain additional CUDA workspaces even after those threads exit. This can leave too little room for the extra short-input cache and increase transfer traffic. Creating and joining a new thread for each request can also grow host memory usage. Monitor process memory and free VRAM. To reclaim process resources between batches, close the classifier normally and exit the process.
+
+Leave the `with` block after a failed inference or initialization. Python preserves the first exception and records failed cleanup steps in `__notes__`. The CLI reports these steps on stderr. A shutdown failure alone gives exit code 1. After interrupted initialization you can reopen in the same process if work has drained and release was confirmed. Torifuda refuses to reopen if synchronization or cleanup is uncertain. On a restart request or CUDA fault, exit the old process, check with `nvidia-smi` that its PID is gone and memory is free, then run `doctor --runtime-only` in a fresh process before starting again.
+
+## Test and troubleshoot
+
+Run unit tests after syncing dependencies. They require no weights or GPU.
+
+```bash
+uv run --frozen --offline python -m unittest discover -s tests -v
+```
+
+The first command below needs a build and the target GPU. The second also needs verified weights and consent. It checks text, both images, reference encoding, cache transitions and context limits.
+
+```bash
+uv run --frozen --offline python tests/native_smoke.py
+uv run --frozen --offline python tests/model_smoke.py "$CLEF2_SRC" -v
+```
+
+For the GPU failure tests without weights, follow the build instructions in [native_lifecycle.cpp](tests/native_lifecycle.cpp) and run `"$BUILD/lifecycle"`. Set `BUILD` to the absolute path under `build/` selected by `directory` in `build/native.json`. The test executable simulates CUDA failures and checks rollback and reinitialization. Set `CUDART` to the absolute file path in `cuda.library` in `build/native.json`.
+
+If startup fails, check `doctor`, the pinned revision and free VRAM. Keep the selected build directory, the virtual environment, the CUDA libraries and the verified source available. Reverify a moved or changed source.
+
+## Support
+
+Once the issue tracker is open, report reproducible problems with the tested configuration in **Torifuda's own GitHub Issues**. Include the Torifuda revision, GPU model, software versions and a minimal example using synthetic data. Remove private inputs, weights and local paths. Support is best effort. We cannot promise response times or individual setup help.
+
+Keep suspected vulnerabilities out of public issues. Use **Security → Report a vulnerability** on the Torifuda repository when available. If private reporting is unavailable, wait for a private channel before sharing details.
+
+## License and development
+
+Copyright © 2026 KotaroFurukawa. Torifuda's original code, documentation and examples use the [MIT License](LICENSE). The Qwen4 tokenization pattern uses [Apache-2.0](LICENSES/clef-2-LICENSE.txt). See [third-party notices](THIRD_PARTY_NOTICES.md) for the sources and changes.
+
+Torifuda is an independent project. The maintainer handles Torifuda reports and checks whether a problem also occurs upstream before contacting other projects. AI coding agents assisted with implementation and testing. Validation included regression tests, text and image comparisons and a continuous one-hour run on an RTX 3060. A separate AI agent reviewed the code and evidence.

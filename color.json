@@ -1,0 +1,1 @@
+{"model":"Cloudflare/clef-2","state":"","questions":{"color":{"type":"choice","instructions":"画像の主な色を選んでください。","criteria":{"red":"赤","blue":"青"}}}}

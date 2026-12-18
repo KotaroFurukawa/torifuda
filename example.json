@@ -1,0 +1,1 @@
+{"model":"Cloudflare/clef-2","id":"sample-01","state":"届いた靴のサイズが合わず、返品を希望します。","questions":{"intent":{"type":"choice","instructions":"問い合わせの目的を選んでください。","criteria":{"return":"返品","delivery":"配送状況の確認","new":"新規注文"}}}}

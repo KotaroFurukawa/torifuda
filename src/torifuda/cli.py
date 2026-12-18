@@ -1,0 +1,119 @@
+"""Source setup and an offline UTF-8 JSON Lines client."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .system import CleanupNote, SetupError, check_cpu, check_environment, doctor, libraries
+from .verify import verify
+
+
+def lines(stream, single):
+    from .protocol import LINE_LIMIT
+
+    if single:
+        data = stream.read(LINE_LIMIT + 2).removesuffix(b"\n")
+        yield data if len(data) <= LINE_LIMIT else None
+        return
+    while part := stream.readline(LINE_LIMIT + 2):
+        if len(part.removesuffix(b"\n")) <= LINE_LIMIT:
+            yield part
+        else:
+            while part and not part.endswith(b"\n"):
+                part = stream.readline(65536)
+            yield None
+
+
+def serve(model, stream, output, *, single=False, image=None):
+    from .protocol import MODEL, Invalid, image_url, parse
+
+    status = 0
+    for line, data in enumerate(lines(stream, single), 1):
+        tracking = {}
+        try:
+            if data is None:
+                raise Invalid("line_too_long")
+            request = parse(data)
+            if "id" in request:
+                key = request.pop("id")
+                if not isinstance(key, str) or not 1 <= len(key) <= 128 or not key.isprintable():
+                    raise Invalid("invalid_id")
+                tracking["id"] = key
+            request.setdefault("model", MODEL)
+            if image is not None:
+                if "images" in request:
+                    raise Invalid("invalid_images")
+                request["images"] = [image_url(image)]
+            response, raw = model.classify(request)
+            answer = {**tracking, **response, "raw": raw}
+        except Invalid as exc:
+            status = 2
+            answer = {**tracking, "error": str(exc), "line": line}
+        print(json.dumps(answer, allow_nan=False), file=output, flush=True)
+    return status
+
+
+def run(args):
+    check_environment()
+    check_cpu()
+    from .cuda import load_torch
+
+    load_torch()
+    from .runtime import classifier
+
+    with classifier(args.source, trust=args.trust_model_code, warm=args.warm) as model:
+        print(json.dumps({"ready": True, "libraries": libraries()}), file=sys.stderr, flush=True)
+        if args.file is None:
+            return serve(model, sys.stdin.buffer, sys.stdout)
+        with args.file.open("rb") as stream:
+            return serve(model, stream, sys.stdout, single=True, image=args.image)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="torifuda", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    inspect = commands.add_parser("doctor", help="inspect this host without a model", allow_abbrev=False)
+    inspect.add_argument(
+        "--runtime-only", action="store_true", help="check the built libraries without build tools"
+    )
+    build = commands.add_parser("build", help="build the native libraries", allow_abbrev=False)
+    build.add_argument("--strata-source", type=Path, help="clean Strata Git root at the pinned revision")
+    check = commands.add_parser("verify", help="hash all BF16 release files", allow_abbrev=False)
+    decide = commands.add_parser("decide", help="classify a file or read JSON Lines", allow_abbrev=False)
+    for command in (check, decide):
+        command.add_argument("--source", type=Path, required=True)
+        command.add_argument(
+            "--trust-model-code", action="store_true", help="authorize the reviewed joint_schema_model.py"
+        )
+    decide.add_argument("--file", type=Path, help="one JSON request instead of JSON Lines on stdin")
+    decide.add_argument("--image", type=Path, help="local PNG or JPEG for --file")
+    decide.add_argument("--warm", action="store_true", help="prefetch expert pages at startup")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "decide":
+            if args.image is not None and args.file is None:
+                parser.error("--image requires --file")
+            return run(args)
+        if args.command == "doctor":
+            result = doctor(runtime_only=args.runtime_only)
+        elif args.command == "build":
+            from .build import build as compile_native
+
+            result = compile_native(args.strata_source)
+        else:
+            result = verify(args.source, args.trust_model_code)
+        print(json.dumps(result, allow_nan=False))
+        return int(bool(result.get("errors")))
+    except Exception as exc:  # noqa: BLE001 - final CLI boundary
+        # Arbitrary exception text and notes may contain input.
+        if isinstance(exc, SetupError):
+            print(f"torifuda: {exc}", file=sys.stderr)
+        else:
+            print(f"torifuda: {args.command} failed ({type(exc).__name__})", file=sys.stderr)
+        notes = getattr(exc, "__notes__", None)
+        if isinstance(notes, list):
+            for note in notes:
+                if isinstance(note, CleanupNote):
+                    print(note, file=sys.stderr)
+    return 1
