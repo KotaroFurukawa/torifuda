@@ -14,9 +14,9 @@ English · [日本語](README.ja.md)
 | GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup checks for 11 GiB free as a precaution. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
-| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). No AVX2-only mode, Q4/Q8 weights, video, multiple images, batching or text generation. |
+| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. No AVX2-only mode, Q8 weights, video, multiple images, batching or text generation. |
 
-The classifier uses local files and CPU memory. Keep the BF16 release available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
+The classifier uses local files and CPU memory. Keep the selected model directory available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
 
 ## Get the source
 
@@ -149,6 +149,26 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-co
 Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. Giving the flag to `decide` at first use also runs full verification. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
 
 Each startup compares revision, resolved path, device, inode, size and timestamps, then hashes the exact Python bytes it executes. Changes require a new verification. To rehash all weights, rerun `verify`. Leave the same cache location in use for inference.
+
+### Optional local Q4
+
+The default is BF16. Q4 saves space and reduces transfers. Quantization can change probabilities, rankings and answers. Check it with your own labelled examples before use. Run the build and the BF16 verification above, including the code review and consent step. Use the same locked CUDA environment, the GPU on its own, and a **new** directory outside the source. Its parent must exist. Allow another 65,847,590,097 bytes plus filesystem overhead and free space for normal operation. A Q4-only installation still needs substantial CPU memory and the same GPU.
+
+```bash
+export CLEF2_Q4=/path/to/new-clef2-q4
+uv run --frozen --offline python tests/q4_smoke.py
+uv run --frozen --offline torifuda pack-q4 --source "$CLEF2_SRC" --output "$CLEF2_Q4"
+uv run --frozen --offline torifuda verify --format q4 --source "$CLEF2_Q4" --trust-model-code
+uv run --frozen --offline python tests/q4_smoke.py --source "$CLEF2_Q4"
+uv run --frozen --offline torifuda decide --format q4 --source "$CLEF2_Q4" --file joint.json
+uv run --frozen --offline torifuda serve --format q4 --source "$CLEF2_Q4" --port 8000
+```
+
+The last command runs until you stop it. The Python option is `classifier(Path(source), format="q4")`. Model selection is local to the process. HTTP clients use the [same schema](HTTP.md). Omit `--format` or use `--format bf16` for the original. To run the full GPU tests use `uv run --frozen --offline python tests/model_smoke.py "$CLEF2_Q4" --format q4 -v`.
+
+Conversion reads the verified BF16 files directly. It copies the original Python module for use under the same consent. Keep these files private. The tool streams data into a sibling temporary directory, checks all 59 file hashes against a pinned manifest and publishes the directory without replacing an existing path. A crash may leave an incomplete `.torifuda-*` directory. Never use it as a model. Use a fresh destination on retry. If publication succeeded but a receipt is missing, or after moving the directory, repeat the Q4 verification above. With a valid receipt you can run from that directory alone. No original path, network access or Q8 step is required.
+
+The `torifuda-q4-v1` manifest records the model, revision, layout, sizes and SHA-256 hashes. Only the 40 layers of 256 routed experts change precision. Each group of 32 weights uses signed codes from −8 through 7, with two least-squares updates and a final FP16 scale. Each expert stores gate/up then down, adjacent codes offset by 8 in low then high nibbles, then all scales. Each row takes 1,769,472 bytes. The GPU reconstructs up to eight rows at a time in BF16, including for short inputs. CPU staging still runs. The 40.96 GB PLE table stays BF16. The pack includes the other prefill and vision tensors, vocabulary, configs, joint head, module and model license. It omits unused MTP tensors.
 
 ### Python startup
 

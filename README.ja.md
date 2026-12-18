@@ -14,9 +14,9 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 | GPU | 可視の sm_86 を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB の空きが必要です。他の GPU 利用は止めておきます。 |
 | ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
 | 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
-| 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。AVX2 のみの環境、Q4・Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
+| 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。AVX2 のみの環境、Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
 
-ローカルファイルと CPU メモリを使います。判定中も BF16 原本を残してください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
+ローカルファイルと CPU メモリを使います。判定中は選んだモデルをその場所に置いてください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
 
 ## ソースの準備
 
@@ -149,6 +149,26 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-co
 成功時は `"verified": 50` と `"trust_model_code": true` が含まれます。`--trust-model-code` を外して検証すると、過去の同意も含めて未同意の状態になります。初回の `decide` にこのオプションを付けても全件検証します。原本と検証記録（`$XDG_CACHE_HOME/torifuda` または `~/.cache/torifuda`）は信頼できるローカルストレージに置き、記録は原本の外に保存してください。使用中の原本は変更しないでください。
 
 毎起動時に版、実パス、デバイス、inode、サイズと時刻を照合し、実行する Python のバイト列を再度ハッシュします。差があれば再検証が必要です。原本全体のハッシュを取り直すには `verify` を再実行します。判定時も同じキャッシュの保存先を使ってください。
+
+### ローカル Q4 を使う場合
+
+既定は BF16 です。Q4 にすると保存量と転送量が減ります。量子化で確率・順位・回答が変わる場合があります。使う前に、用途に合わせた正答付きの例で評価してください。上のビルドと BF16 原本の検証、コードの確認と同意を済ませ、同じ CUDA 環境で GPU を専用に使います。出力先は原本の外で親ディレクトリがある**未作成のパス**にします。追加で 65,847,590,097 バイトに加え、ファイルシステムの管理領域や通常動作用の空きが必要です。変換後も大容量の CPU メモリと同じ GPU が必要です。
+
+```bash
+export CLEF2_Q4=/path/to/new-clef2-q4
+uv run --frozen --offline python tests/q4_smoke.py
+uv run --frozen --offline torifuda pack-q4 --source "$CLEF2_SRC" --output "$CLEF2_Q4"
+uv run --frozen --offline torifuda verify --format q4 --source "$CLEF2_Q4" --trust-model-code
+uv run --frozen --offline python tests/q4_smoke.py --source "$CLEF2_Q4"
+uv run --frozen --offline torifuda decide --format q4 --source "$CLEF2_Q4" --file joint.json
+uv run --frozen --offline torifuda serve --format q4 --source "$CLEF2_Q4" --port 8000
+```
+
+最後のコマンドは停止するまで待ち受けます。Python では `classifier(Path(source), format="q4")` を使います。重みの選択は起動する側が行い、[HTTP の入力形式](HTTP.ja.md) は共通です。原本は `--format` を省くか `--format bf16` で選べます。実モデルの試験は `uv run --frozen --offline python tests/model_smoke.py "$CLEF2_Q4" --format q4 -v` で実行できます。
+
+変換は検証済み BF16 原本から直接行い、同意したモデルの Python コードもそのまま複製します。成果物は手元で管理してください。出力先の隣に一時ディレクトリを作って分割処理し、固定したマニフェストで全 59 ファイルのハッシュを検査してから、既存パスを上書きせず確定します。異常終了で残った `.torifuda-*` は使わず、再試行は新しい出力先を指定します。確定後に検証記録だけが作れなかった場合や、出力を移動した場合は上の Q4 検証をやり直します。検証後は出力一式だけで判定できます。原本のパス・ネットワーク・Q8 は不要です。
+
+`torifuda-q4-v1` のマニフェストにはモデル、原本の版、配置、サイズと SHA-256 を記録します。精度を変えるのは各層 256 個、全 40 層のルーティング対象の expert だけです。重み 32 個ごとに −8〜7 の符号付き整数を使い、最小二乗で 2 回補正してからスケールを FP16 にします。各 expert は gate/up、down の順で、隣り合う値に 8 を足して下位・上位 4 ビットに収め、末尾にスケールを並べます。1 個は 1,769,472 バイトです。短い入力でも GPU で最大 8 個ずつ BF16 に展開し、CPU は転送準備に使います。40.96 GB の PLE 表は BF16 を維持します。判定や画像処理に使う他のテンソル、語彙・設定・判定ヘッド、コード、モデルのライセンスを含み、未使用の MTP テンソルを省きます。
 
 ### Python の起動時間
 
