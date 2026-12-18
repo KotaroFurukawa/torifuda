@@ -102,6 +102,18 @@ class ModelTests(unittest.TestCase):
             model.decide(dict(self.text, state={"nested": ["<|image_pad|>"]}))
         self.assertEqual(model.decide(self.text)["answers"]["intent"]["choice"], "return")
 
+    def test_mixed_reference_answers(self):
+        questions = {
+            **self.text["questions"],
+            "refund": {"type": "noul"},
+            "new": {"type": "noul", "criteria": {"false": "Return", "true": "New order"}},
+            "urgency": {"type": "score", "criteria": ["Low", "Normal", "High"]},
+            "level": {"type": "score", "criteria": [str(i) for i in range(64)]},
+        }
+        out, raw = self.model.classify(dict(self.text, questions=questions))
+        for key, spec in questions.items():
+            self.assertEqual(out["answers"][key], self.model.schema.systemone_answer(spec, raw[key]))
+
     def test_boundaries_and_history(self):
         model = self.model
 

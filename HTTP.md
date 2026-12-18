@@ -40,7 +40,7 @@ of [Cloudflare](https://huggingface.co/Cloudflare/clef-2/blob/0fe0dd34811ce74027
 | Field | Accepted or returned |
 |---|---|
 | model | Defaults to `Cloudflare/clef-2`. HTTP also echoes `jev-latest` and `openjev-latest` as aliases of this same fixed local model. No downloading or switching. |
-| state, questions | String, object or array and 1–64 named choices with 2–128 string criteria each. Try [joint.json](joint.json). Same limits as the CLI. |
+| state, questions | String, object or array and 1–64 named questions. Each choice has 2–128 string criteria. Try [joint.json](joint.json). Same limits as the CLI. |
 | images | Omit, send an empty array or send one PNG/JPEG data URL in an array. No paths, remote URLs or video. |
 | answers | Keyed by question ID. Choice is the maximum unrounded probability. Confidence is that probability, with both confidence and distribution rounded to four decimals. No entropy calculation. |
 | usage | Total input including image tokens counted once, zero output tokens. CLI and Python also break out image tokens. No timings or raw probabilities over HTTP. |
@@ -49,6 +49,18 @@ An invalid request such as `{}` returns HTTP 400 and `{"error":"invalid_request"
 `id` and `raw` are rejected. A wrong route gives 404, wrong media type 415, oversized body 413.
 The limit is 16 MiB. Use a non-browser client with a loopback Host and no Origin.
 There is no authentication, TLS or access log. Use only on a trusted host and never forward the port.
+
+## Answer types
+
+All interfaces accept the same three question types. Mix them in `questions`.
+Use nonblank string instructions or omit them to use the question ID.
+
+- `{"type":"choice","criteria":{"a":"Refund","b":"Other"}}` returns a selected ID and the distribution above.
+- `{"type":"noul","instructions":"Does the buyer want a refund?"}` returns the probability of true as `noul`. Optionally supply one or both of `true`, `false` in a criteria object. The pinned model provides defaults.
+- `{"type":"score","criteria":["Low","Normal","High"]}` returns the expected zero-based index as `score`, the highest probability as `confidence`, a numbered `legend` and per-index probabilities. Provide 2–64 ordered strings.
+
+These use the unrounded distribution for computation. The final numbers are rounded to four decimals.
+Use the CLI for raw probabilities. We omit unverified features such as structured instructions and null option descriptions.
 
 ## Lifecycle
 

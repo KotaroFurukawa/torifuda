@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from .protocol import CONTEXT, Invalid, grid, read_image, validate
+from .protocol import CONTEXT, Invalid, grid, option_order, read_image, validate
 
 
 class Tokenizer:
@@ -158,7 +158,12 @@ def encode(schema, processor, request):
     if encoded.input_ids.count(248056) != sum(h * w for h, w in dims):
         raise RuntimeError("Unexpected image positions")
     for q, (name, choices) in zip(encoded.questions, questions.items(), strict=True):
-        if q.question_id != name or list(q.option_ids) != sorted(choices):
+        kind = request["questions"][name]["type"]
+        if (
+            q.question_id != name
+            or q.question_type != schema.QUESTION_TYPES[kind]
+            or list(q.option_ids) != option_order(kind, choices)
+        ):
             raise RuntimeError("Unexpected schema positions")
     return encoded, images, dims
 

@@ -21,6 +21,7 @@ CONTEXT = 4096
 BUDGET = 384
 MAX_QUESTIONS = 64
 MAX_CHOICES = 128
+MAX_LEVELS = 64
 MIME = {"PNG": "data:image/png;base64,", "JPEG": "data:image/jpeg;base64,"}
 
 
@@ -99,11 +100,29 @@ def options(name, question):
         not nonblank(name)
         or not isinstance(question, dict)
         or question.keys() - {"type", "instructions", "criteria"}
-        or question.get("type") != "choice"
+        or question.get("type") not in ("choice", "score", "noul")
         or not nonblank(question.get("instructions", name))
     ):
         raise Invalid("invalid_question")
+    if question["type"] == "noul":
+        criteria = question.get("criteria", {})
+        if (
+            not isinstance(criteria, dict)
+            or criteria.keys() - {"true", "false"}
+            or not all(map(nonblank, criteria.values()))
+        ):
+            raise Invalid("invalid_choices")
+        # Unspecified descriptions are supplied by the pinned schema itself.
+        return {key: criteria.get(key, "") for key in ("true", "false")}
     choices = question.get("criteria")
+    if question["type"] == "score":
+        if (
+            not isinstance(choices, list)
+            or not 2 <= len(choices) <= MAX_LEVELS
+            or not all(map(nonblank, choices))
+        ):
+            raise Invalid("invalid_choices")
+        return {str(i): label for i, label in enumerate(choices)}
     if (
         not isinstance(choices, dict)
         or not 2 <= len(choices) <= MAX_CHOICES
@@ -195,6 +214,10 @@ def grid(image, budget=BUDGET):
     return nh, nw
 
 
+def option_order(kind, choices):
+    return sorted(choices) if kind == "choice" else list(choices)
+
+
 def result(request, raw, tokens, cells):
     fields = validate(request)
     if (
@@ -204,23 +227,37 @@ def result(request, raw, tokens, cells):
         or bool(cells) != bool(request.get("images"))
     ):
         raise RuntimeError("Unexpected decision output")
-    answers = {name: answer(choices, raw[name]) for name, choices in fields.items()}
+    answers = {
+        name: answer(request["questions"][name]["type"], choices, raw[name])
+        for name, choices in fields.items()
+    }
     usage = {"input_tokens": tokens, "image_tokens": cells, "output_tokens": 0}
     return {"model": MODEL, "answers": answers, "usage": usage}
 
 
-def answer(choices, raw):
+def answer(kind, choices, raw):
     if (
-        list(raw) != sorted(choices)
+        list(raw) != option_order(kind, choices)
         or not all(math.isfinite(p) and 0 <= p <= 1 for p in raw.values())
         or abs(math.fsum(raw.values()) - 1) > 1e-6
     ):
         raise RuntimeError("Unexpected option scores")
-    # Encoding sorts IDs. Only a true tie is broken by the supplied order.
+    if kind == "noul":
+        return {"type": kind, "noul": round(raw["true"], 4)}
+    probabilities = {key: round(raw[key], 4) for key in choices}
+    if kind == "score":
+        return {
+            "type": kind,
+            "score": round(sum(i * raw[key] for i, key in enumerate(choices)), 4),
+            "confidence": round(max(raw.values()), 4),
+            "legend": choices,
+            "probabilities": probabilities,
+        }
+    # Encoding sorts choice IDs. Only a true tie is broken by the supplied order.
     winner = max(choices, key=raw.__getitem__)
     return {
         "type": "choice",
         "choice": winner,
         "confidence": round(raw[winner], 4),
-        "probabilities": {key: round(raw[key], 4) for key in choices},
+        "probabilities": probabilities,
     }

@@ -138,6 +138,33 @@ class Decisions(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 result(request, raw, 100, 0)
 
+    def test_mixed_types_and_numeric_level_order(self):
+        request = body(
+            questions={
+                "choice": body()["questions"]["q"],
+                "yes": {"type": "noul", "criteria": {"true": "Y"}},
+                "level": {"type": "score", "criteria": [f"L{i}" for i in range(12)]},
+            }
+        )
+        scores = {str(i): 0.0 for i in range(12)}
+        scores.update({"1": 0.33333, "11": 0.66667})
+        raw = {"choice": {"0": 1, "1": 0}, "yes": {"true": 0.12501, "false": 0.87499}, "level": scores}
+        answers = result(request, raw, 220, 0)["answers"]
+        self.assertEqual(answers["yes"], {"type": "noul", "noul": 0.125})
+        self.assertEqual(answers["level"]["score"], 7.6667)
+        self.assertEqual(answers["level"]["confidence"], 0.6667)
+        self.assertEqual(answers["level"]["legend"]["11"], "L11")
+        for invalid in (
+            {"type": "noul", "criteria": {"yes": "Y"}},
+            {"type": "noul", "criteria": {"true": None}},
+            {"type": "noul", "criteria": []},
+            {"type": "score", "criteria": ["only"]},
+            {"type": "score", "criteria": ["one", " "]},
+            {"type": "score", "criteria": ["one"] * 65},
+        ):
+            with self.assertRaises(Invalid):
+                validate(body(questions={"q": invalid}))
+
     def test_bad_json(self):
         for bad in (
             b"[]",
