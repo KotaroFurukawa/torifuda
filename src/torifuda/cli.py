@@ -115,11 +115,14 @@ def main(argv=None):
     )
     build = commands.add_parser("build", help="build the native libraries", allow_abbrev=False)
     build.add_argument("--strata-source", type=Path, help="clean Strata Git root at the pinned revision")
-    check = commands.add_parser("verify", help="hash all BF16 release files", allow_abbrev=False)
+    check = commands.add_parser("verify", help="hash all required files", allow_abbrev=False)
     decide = commands.add_parser("decide", help="classify a file or read JSON Lines", allow_abbrev=False)
     server = commands.add_parser("serve", help="local SystemOne HTTP on 127.0.0.1", allow_abbrev=False)
     server.add_argument("--port", type=int, default=8000, help="loopback port (0 for an assigned port)")
-    for command in (check, decide, server):
+    pack = commands.add_parser("pack-q4", help="convert the pinned BF16 release locally", allow_abbrev=False)
+    pack.add_argument("--output", type=Path, required=True, help="new directory outside the source")
+    check.add_argument("--format", choices=("bf16", "q4"), default="bf16")
+    for command in (check, decide, server, pack):
         command.add_argument("--source", type=Path, required=True)
         command.add_argument(
             "--trust-model-code", action="store_true", help="authorize the reviewed joint_schema_model.py"
@@ -144,8 +147,12 @@ def main(argv=None):
             from .build import build as compile_native
 
             result = compile_native(args.strata_source)
+        elif args.command == "pack-q4":
+            from .packing import pack as convert
+
+            result = convert(args.source, args.output, args.trust_model_code)
         else:
-            result = verify(args.source, args.trust_model_code)
+            result = verify(args.source, args.trust_model_code, format=args.format)
         print(json.dumps(result, allow_nan=False))
         return int(bool(result.get("errors")))
     except Exception as exc:  # noqa: BLE001 - final CLI boundary

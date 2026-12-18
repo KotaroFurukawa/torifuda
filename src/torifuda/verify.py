@@ -1,4 +1,4 @@
-"""Verify the fixed, materialized BF16 release and authorize its Python module."""
+"""Verify the pinned BF16 or derived Q4 files and authorize the Python module."""
 
 import hashlib
 import json
@@ -15,7 +15,9 @@ from .system import SetupError
 PINS = json.loads(Path(__file__).with_name("pins.json").read_bytes())
 FILES = PINS["files"]
 SCHEMA = "joint_schema_model.py"
-REVERIFY = "Model verification missing or out of date. Run torifuda verify --source PATH"
+REVERIFY = (
+    "Model verification missing or out of date. Run torifuda verify --source PATH with the right format"
+)
 CONSENT = "Review joint_schema_model.py and add --trust-model-code to verify or decide"
 
 
@@ -33,15 +35,27 @@ def receipt(root):
     return target
 
 
-def stamp(path):
+def stamp(path, files=None):
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size != FILES[path.name]["size"]:
+    files = FILES if files is None else files
+    if not stat.S_ISREG(info.st_mode) or info.st_size != files[path.name]["size"]:
         raise SetupError("Expected a regular file of the pinned size for " + path.name)
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def snapshot(root):
-    return {name: stamp(root / name) for name in FILES}
+def snapshot(root, files=None):
+    files = FILES if files is None else files
+    return {name: stamp(root / name, files) for name in files}
+
+
+def selected(root, format):
+    if format == "bf16":
+        return FILES
+    if format == "q4":
+        from .packing import pinned_files
+
+        return pinned_files(root)
+    raise SetupError("Expected bf16 or q4")
 
 
 def record(root, stamps, consent):
@@ -53,24 +67,37 @@ def record(root, stamps, consent):
     }
 
 
-def verify(source, trust=False):
-    root = source_path(source)
-    target = receipt(root)
+def check_files(root, files):
     try:
-        initial = snapshot(root)
+        initial = snapshot(root, files)
 
         def check(name):
             with (root / name).open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if digest != FILES[name]["sha256"]:
+            if digest != files[name]["sha256"]:
                 raise SetupError("SHA-256 mismatch for " + name)
 
         with ThreadPoolExecutor(4) as pool:
-            list(pool.map(check, FILES))
-        if initial != snapshot(root):
+            list(pool.map(check, files))
+        if initial != snapshot(root, files):
             raise SetupError("Source changed during verification")
     except OSError as exc:
-        raise SetupError("Missing or unreadable BF16 file") from exc
+        raise SetupError("Missing or unreadable model file") from exc
+    return initial
+
+
+def verify(source, trust=False, *, format="bf16"):
+    root = source_path(source)
+    receipt(root)
+    files = selected(root, format)
+    initial = check_files(root, files)
+    return save_receipt(root, files, initial, trust)
+
+
+def save_receipt(root, files, initial, trust):
+    target = receipt(root)
+    if initial != snapshot(root, files):
+        raise SetupError("Model files changed before recording verification")
 
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = None
@@ -90,26 +117,26 @@ def verify(source, trust=False):
     return {
         "model": PINS["model"],
         "revision": PINS["revision"],
-        "verified": len(FILES),
-        "bytes": sum(v["size"] for v in FILES.values()),
+        "verified": len(files),
+        "bytes": sum(v["size"] for v in files.values()),
         "trust_model_code": trust,
     }
 
 
-def authorize(source, trust=False):
+def authorize(source, trust=False, *, format="bf16"):
     root = source_path(source)
     target = receipt(root)
     if not target.exists() and trust:
-        verify(root, True)
+        verify(root, True, format=format)
     try:
         if target.is_symlink() or not target.is_file() or target.stat().st_size > 1 << 20:
             raise SetupError(REVERIFY)
         data = json.loads(target.read_bytes())
-        current = snapshot(root)
+        current = snapshot(root, selected(root, format))
         if data == record(root, current, False):
             if not trust:
                 raise SetupError(CONSENT)
-            verify(root, True)
+            verify(root, True, format=format)
         elif data != record(root, current, True):
             raise SetupError(REVERIFY)
     except (OSError, ValueError, RecursionError) as exc:
