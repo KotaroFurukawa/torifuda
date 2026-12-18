@@ -195,6 +195,26 @@ class LifecycleTests(unittest.TestCase):
             self.assertTrue(model.decide({})["ok"])
         self.check_released()
 
+    def test_extra_cache_after_large_input(self):
+        experts = importlib.import_module("torifuda.experts")
+        cuda = experts.torch.cuda
+        cuda.empty_cache = Mock()
+        mib = 1 << 20
+        cuda.memory_allocated.return_value = 9150 * mib
+        cuda.memory_reserved.return_value = 10600 * mib
+        # Before reclaiming small blocks, a 1,080 MiB allocation would leave 8 MiB.
+        cuda.mem_get_info.side_effect = [(1088 * mib, 0), (2200 * mib, 0)]
+        self.assertTrue(experts.extra_available(True))
+        cuda.empty_cache.assert_called_once()
+        cuda.mem_get_info.side_effect = [(1088 * mib, 0), (1500 * mib, 0)]
+        self.assertFalse(experts.extra_available(True))
+        cuda.empty_cache.reset_mock()
+        cuda.mem_get_info.side_effect = [(1088 * mib, 0), (2300 * mib, 0), (300 * mib, 0)]
+        self.assertTrue(experts.extra_available(False))
+        self.assertTrue(experts.extra_available(True))
+        self.assertFalse(experts.extra_available(True))
+        cuda.empty_cache.assert_not_called()
+
     def test_partial_pair_and_reuse_after_interruption(self):
         one, compute, copy = Resource(), Resource(), Resource()
         primary = KeyboardInterrupt("second stream")

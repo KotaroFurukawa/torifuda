@@ -20,6 +20,21 @@ class Group:
     from_cache: bool
 
 
+def extra_available(q4):
+    cuda = torch.cuda
+    free, _ = cuda.mem_get_info()
+    unused = cuda.memory_reserved() - cuda.memory_allocated()
+    if free + unused < 2048 * 2**20:
+        return False
+    # After a long request, many small cached blocks may be unable to serve
+    # one contiguous 1,080 MiB Q4 allocation. Return them before deciding.
+    if q4 and free < 1600 * 2**20:
+        cuda.empty_cache()
+        free, _ = cuda.mem_get_info()
+        return free >= 1600 * 2**20
+    return True
+
+
 class Experts:
     def __init__(self, files, kernels, pool, copy_stream):
         self.k = kernels
@@ -52,9 +67,7 @@ class Experts:
         if tokens > 768:
             self.recent = None
         elif self.recent is None:
-            free, _ = torch.cuda.mem_get_info()
-            unused = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-            if free + unused >= 2048 * 2**20:
+            if extra_available(self.q4):
                 try:
                     self.recent = Recent(
                         16 if self.q4 else 5, width=self.cache.shape[-1], dtype=self.cache.dtype
