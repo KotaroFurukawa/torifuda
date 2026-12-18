@@ -14,7 +14,7 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 | GPU | 可視の sm_86 を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB の空きが必要です。他の GPU 利用は止めておきます。 |
 | ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
 | 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
-| 対応範囲 | 1 件に `choice` 1 問。AVX2 のみの環境、Q4・Q8 重み、動画、複数画像、バッチ、文章生成、HTTP サービスは対象外です。 |
+| 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice` 1 問。AVX2 のみの環境、Q4・Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
 
 ローカルファイルと CPU メモリを使います。判定中も BF16 原本を残してください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
 

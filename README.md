@@ -14,7 +14,7 @@ English · [日本語](README.ja.md)
 | GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup checks for 11 GiB free as a precaution. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
-| Scope | A single `choice` question per request. No AVX2-only mode, Q4/Q8 weights, video, multiple images, batching, text generation or HTTP service. |
+| Scope | A single `choice` question per request via CLI, Python or [local HTTP](HTTP.md). No AVX2-only mode, Q4/Q8 weights, video, multiple images, batching or text generation. |
 
 The classifier uses local files and CPU memory. Keep the BF16 release available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
 

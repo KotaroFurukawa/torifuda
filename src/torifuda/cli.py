@@ -81,7 +81,7 @@ def serve(model, stream, output, *, single=False, image=None):
 def run(args):
     check_environment()
     # Read a bounded snapshot once. A path error must not allocate a GPU model.
-    if args.file is not None:
+    if args.command == "decide" and args.file is not None:
         with args.file.open("rb") as stream:
             row = next(requests(stream, sys.stdout, single=True, image=args.image))
         if row is None:
@@ -92,7 +92,14 @@ def run(args):
     load_torch()
     from .runtime import classifier
 
-    with classifier(args.source, trust=args.trust_model_code, warm=args.warm) as model:
+    def factory():
+        return classifier(args.source, trust=args.trust_model_code, warm=args.warm)
+
+    if args.command == "serve":
+        from .http import serve as http_serve
+
+        return http_serve(factory, args.port) or 0
+    with factory() as model:
         print(json.dumps({"ready": True, "libraries": libraries()}), file=sys.stderr, flush=True)
         if args.file is None:
             return serve(model, sys.stdin.buffer, sys.stdout)
@@ -110,16 +117,23 @@ def main(argv=None):
     build.add_argument("--strata-source", type=Path, help="clean Strata Git root at the pinned revision")
     check = commands.add_parser("verify", help="hash all BF16 release files", allow_abbrev=False)
     decide = commands.add_parser("decide", help="classify a file or read JSON Lines", allow_abbrev=False)
-    for command in (check, decide):
+    server = commands.add_parser("serve", help="local SystemOne HTTP on 127.0.0.1", allow_abbrev=False)
+    server.add_argument("--port", type=int, default=8000, help="loopback port (0 for an assigned port)")
+    for command in (check, decide, server):
         command.add_argument("--source", type=Path, required=True)
         command.add_argument(
             "--trust-model-code", action="store_true", help="authorize the reviewed joint_schema_model.py"
         )
     decide.add_argument("--file", type=Path, help="one JSON request instead of JSON Lines on stdin")
     decide.add_argument("--image", type=Path, help="local PNG or JPEG for --file")
-    decide.add_argument("--warm", action="store_true", help="prefetch expert pages at startup")
+    for command in (decide, server):
+        command.add_argument("--warm", action="store_true", help="prefetch expert pages at startup")
     args = parser.parse_args(argv)
     try:
+        if args.command == "serve":
+            if not 0 <= args.port <= 65535:
+                parser.error("--port must be between 0 and 65535")
+            return run(args)
         if args.command == "decide":
             if args.image is not None and args.file is None:
                 parser.error("--image requires --file")
