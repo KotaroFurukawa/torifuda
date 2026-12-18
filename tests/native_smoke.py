@@ -4,14 +4,14 @@ import ctypes as ct
 import json
 
 from torifuda.build import load
-from torifuda.system import check_cpu, check_gpu, libraries
+from torifuda.cuda import load_torch
+from torifuda.system import check_cpu, check_environment, check_gpu, libraries
 
 
 def main():
+    check_environment()
     check_cpu()
-    import torch
-
-    check_gpu(torch)
+    check_gpu(load_torch())
     gpu, host = load()
     routes = (ct.c_int * 8)(1, 3, 2, 7, 6, 0, 5, 4)
     cache = (ct.c_int * 256)(*([-1] * 256))

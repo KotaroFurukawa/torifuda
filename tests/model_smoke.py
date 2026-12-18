@@ -5,12 +5,16 @@ import sys
 import unittest
 from pathlib import Path
 
-import torch
+from torifuda.cuda import load_torch
+from torifuda.system import SetupError, check_cpu, check_environment
 
-from torifuda import inputs
-from torifuda.protocol import Invalid, image_url, result
-from torifuda.runtime import classifier
-from torifuda.system import SetupError
+check_environment()
+check_cpu()
+torch = load_torch()
+
+from torifuda import inputs  # noqa: E402
+from torifuda.protocol import Invalid, image_url, result  # noqa: E402
+from torifuda.runtime import classifier  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 

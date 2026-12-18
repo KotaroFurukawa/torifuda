@@ -22,6 +22,8 @@ from torifuda.system import SetupError
 def git(root, *args):
     return subprocess.check_output(
         ["git", "-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
         stderr=subprocess.PIPE,
     )
 
@@ -204,6 +206,23 @@ class CheckoutTests(CheckoutFixture, unittest.TestCase):
         self.rejected(self.source)
 
 
+class ToolchainTests(unittest.TestCase):
+    def test_record_cmake_and_ninja(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "CMakeCache.txt"
+            cache.write_text(f"CMAKE_CXX_COMPILER:FILEPATH={sys.executable}\n")
+            with self.assertRaisesRegex(SetupError, "LINKER"):
+                build.toolchain(root)
+            cache.write_text(cache.read_text() + f"CMAKE_LINKER:FILEPATH={sys.executable}\n")
+            commands = "c++ -O2 host.cpp -o libtorifuda_host.so\nnvcc bridge.cu -o libtorifuda.so"
+            with patch.object(subprocess, "check_output", side_effect=["cc 1", "ld 2", commands]):
+                result = build.toolchain(root)
+            self.assertEqual(result["ninja"], commands.splitlines())
+            self.assertEqual(result["linker"]["version"], "ld 2")
+            self.assertEqual(result["cxx_compiler"]["path"], str(Path(sys.executable).resolve()))
+
+
 class NativeTests(CheckoutFixture, unittest.TestCase):
     """Real Git trees, with CMake and the dynamic loader replaced."""
 
@@ -228,6 +247,7 @@ class NativeTests(CheckoutFixture, unittest.TestCase):
         }
         self.select = self.enterContext(patch.object(cuda, "toolkit", return_value=self.selection))
         self.link = self.enterContext(patch.object(cuda, "check_link"))
+        self.enterContext(patch.object(build, "toolchain", return_value={"ninja": ["c++ -O3"]}))
         self.enterContext(patch.object(cuda, "load_torch"))
         self.runtime = self.enterContext(patch.object(cuda, "runtime"))
         self.run = subprocess.run
@@ -270,6 +290,7 @@ class NativeTests(CheckoutFixture, unittest.TestCase):
 
     def test_roundtrip_and_document_only_head(self):
         self.publish()
+        self.assertEqual(self.info["toolchain"]["ninja"], ["c++ -O3"])
         self.assertEqual(set(self.info["native"]), {"CMakeLists.txt", "bridge.cu", "sub/header.hpp"})
         self.assertEqual(self.info["native"]["bridge.cu"], hashlib.sha256(b"original").hexdigest())
         (self.root / "README.md").write_text("new")

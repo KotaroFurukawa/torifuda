@@ -25,10 +25,9 @@ def lines(stream, single):
             yield None
 
 
-def serve(model, stream, output, *, single=False, image=None):
+def requests(stream, output, *, single=False, image=None):
     from .protocol import MODEL, Invalid, image_url, parse
 
-    status = 0
     for line, data in enumerate(lines(stream, single), 1):
         tracking = {}
         try:
@@ -45,17 +44,48 @@ def serve(model, stream, output, *, single=False, image=None):
                 if "images" in request:
                     raise Invalid("invalid_images")
                 request["images"] = [image_url(image)]
+        except Invalid as exc:
+            emit(output, {**tracking, "error": str(exc), "line": line})
+            yield None
+        else:
+            yield line, tracking, request
+
+
+def emit(output, answer):
+    print(json.dumps(answer, allow_nan=False), file=output, flush=True)
+
+
+def decisions(model, rows, output):
+    from .protocol import Invalid
+
+    status = 0
+    for row in rows:
+        if row is None:
+            status = 2
+            continue
+        line, tracking, request = row
+        try:
             response, raw = model.classify(request)
-            answer = {**tracking, **response, "raw": raw}
         except Invalid as exc:
             status = 2
-            answer = {**tracking, "error": str(exc), "line": line}
-        print(json.dumps(answer, allow_nan=False), file=output, flush=True)
+            emit(output, {**tracking, "error": str(exc), "line": line})
+        else:
+            emit(output, {**tracking, **response, "raw": raw})
     return status
+
+
+def serve(model, stream, output, *, single=False, image=None):
+    return decisions(model, requests(stream, output, single=single, image=image), output)
 
 
 def run(args):
     check_environment()
+    # Read a bounded snapshot once. A path error must not allocate a GPU model.
+    if args.file is not None:
+        with args.file.open("rb") as stream:
+            row = next(requests(stream, sys.stdout, single=True, image=args.image))
+        if row is None:
+            return 2
     check_cpu()
     from .cuda import load_torch
 
@@ -66,8 +96,7 @@ def run(args):
         print(json.dumps({"ready": True, "libraries": libraries()}), file=sys.stderr, flush=True)
         if args.file is None:
             return serve(model, sys.stdin.buffer, sys.stdout)
-        with args.file.open("rb") as stream:
-            return serve(model, stream, sys.stdout, single=True, image=args.image)
+        return decisions(model, [row], sys.stdout)
 
 
 def main(argv=None):

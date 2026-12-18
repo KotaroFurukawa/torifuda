@@ -254,6 +254,27 @@ def build(source):
         raise SetupError("Native build failed. Check the sources and run torifuda build again") from exc
 
 
+def toolchain(directory):
+    """Record the configured tools and expanded per-object and link commands."""
+    cache = (directory / "CMakeCache.txt").read_text()
+    result = {}
+    for key in ("CXX_COMPILER", "LINKER"):
+        match = re.search(rf"^CMAKE_{key}:[^=]+=(.+)$", cache, re.MULTILINE)
+        if not match:
+            raise SetupError(f"Missing CMake {key} selection")
+        path = Path(match[1]).resolve(strict=True)
+        result[key.lower()] = {
+            "path": str(path),
+            "sha256": sha256(path),
+            "version": subprocess.check_output([str(path), "--version"], text=True).splitlines()[0],
+        }
+    commands = subprocess.check_output(["ninja", "-t", "commands"], cwd=directory, text=True)
+    result["ninja"] = commands.splitlines()
+    if not all(name in commands for name in (*LIBS, "host.cpp", "bridge.cu")):
+        raise SetupError("Missing native compile or link commands")
+    return result
+
+
 def _build(source):
     checkout = present(ROOT / ".git")
     if source is None and not checkout:
@@ -299,6 +320,7 @@ def _build(source):
     if cuda.toolkit() != info["cuda"]:
         raise SetupError("CUDA inputs changed during the build. " + cuda.BUILD_HINT)
     cuda.check_link(directory, info["cuda"])
+    info["toolchain"] = toolchain(directory)
     info["commands"] = commands
     info["sha256"] = hashes(directory)
     info["record_sha256"] = digest(info)

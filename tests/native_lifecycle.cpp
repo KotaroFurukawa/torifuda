@@ -1,5 +1,6 @@
 // Opt-in Linux GPU test. Link this executable to the shared build, e.g.
-// c++ -std=c++17 -I"$CUDAToolkit_ROOT/include" tests/native_lifecycle.cpp \
+// CUDA_INCLUDE=$(uv run --frozen --offline python -c 'import json; print(json.load(open("build/native.json"))["cuda"]["include"])')
+// c++ -std=c++17 -I"$CUDA_INCLUDE" tests/native_lifecycle.cpp \
 //     "$BUILD/libtorifuda.so" "$CUDART" -ldl \
 //     -Wl,-E,-rpath,"$BUILD:$(dirname "$CUDART")" -o "$BUILD/lifecycle"
 // Only this executable interposes CUDA calls. No real OOM or failed GPU work.

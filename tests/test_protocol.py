@@ -6,6 +6,8 @@ import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
@@ -209,6 +211,28 @@ class Interface(unittest.TestCase):
             cli.main(["decide", "--source", ".", "--image", "test"])
         self.assertEqual(failure.exception.code, 2)
 
+    def test_missing_paths_and_conflict_before_startup(self):
+        with TemporaryDirectory() as root, patch.object(cli, "check_cpu") as start:
+            file = Path(root, "input")
+            args = ["decide", "--source", root, "--file", str(file), "--image", root + "/missing"]
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stderr(err), redirect_stdout(out):
+                self.assertEqual(cli.main(args), 1)
+                self.assertFalse(out.getvalue())
+                file.write_bytes(encode(body(id="a")))
+                self.assertEqual(cli.main(args), 2)
+                file.write_bytes(encode(body(id="b", images=[])))
+                self.assertEqual(cli.main(args), 2)
+            self.assertEqual(
+                [json.loads(s) for s in out.getvalue().splitlines()],
+                [
+                    {"id": "a", "error": "invalid_image_file", "line": 1},
+                    {"id": "b", "error": "invalid_images", "line": 1},
+                ],
+            )
+            self.assertNotIn("ready", err.getvalue())
+            start.assert_not_called()
+
 
 class Images(unittest.TestCase):
     def test_exif_and_rgb(self):
@@ -234,8 +258,29 @@ class Images(unittest.TestCase):
         raw = (HERE / "examples/red.png").read_bytes()
         exact = raw.ljust(IMAGE_LIMIT, b"\0")
         self.assertEqual(read_image(uri(exact)).size, (256, 256))
-        with self.assertRaises(Invalid):
+        with self.assertRaisesRegex(Invalid, "^image_too_large$"):
             read_image(uri(exact + b"x"))
+        with TemporaryDirectory() as root:
+            path = Path(root, "exact.png")
+            path.write_bytes(exact)
+            self.assertEqual(image_url(path), uri(exact))
+            path.write_bytes(exact + b"x")
+            with self.assertRaisesRegex(Invalid, "^image_too_large$"):
+                image_url(path)
+            with (
+                patch.object(Path, "stat", return_value=SimpleNamespace(st_size=1, st_mode=0o100600)),
+                self.assertRaisesRegex(Invalid, "^image_too_large$"),
+            ):
+                image_url(path)
+
+    def test_palette_warning_then_valid_request(self):
+        buf = io.BytesIO()
+        image = Image.new("P", (2, 2))
+        image.putpalette([0, 0, 0, 255, 255, 255, 128, 128, 128])
+        image.save(buf, format="PNG", transparency=b"\x00\x80\xff")
+        with self.assertRaisesRegex(Invalid, "^invalid_image$"):
+            read_image(uri(buf.getvalue()))
+        self.assertEqual(read_image(picture()).mode, "RGB")
 
     def test_wrong_mime_animation_and_corruption(self):
         raw = (HERE / "examples/red.png").read_bytes()

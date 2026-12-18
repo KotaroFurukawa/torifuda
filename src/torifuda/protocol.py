@@ -89,8 +89,10 @@ def validate(request):
 
 def image_url(path):
     try:
-        if not path.is_file() or path.stat().st_size > IMAGE_LIMIT:
+        if not path.is_file():
             raise Invalid("invalid_image_file")
+        if path.stat().st_size > IMAGE_LIMIT:
+            raise Invalid("image_too_large")
         with path.open("rb") as stream:
             data = stream.read(IMAGE_LIMIT + 1)
     except OSError as exc:

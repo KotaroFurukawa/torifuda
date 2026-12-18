@@ -215,6 +215,18 @@ uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --warm
 | 1 | 環境、検証、推論、終了処理の致命的な失敗。後続の処理を停止。 |
 | 2 | 1 件以上の入力不備、またはコマンド引数の誤り。 |
 
+0.1.0 からの変更点として、モデル読込み前に `--file` と指定された `--image` を各 1 回読みます。
+入力ファイルを開けない場合は終了 1 です。画像ファイルを読めない場合は `invalid_image_file`、
+画像指定の競合は `invalid_images`、10 MiB **超** はファイルでもデータ URL と同じ
+`image_too_large` に変更しました（終了 2）。一部の透過度テーブル付きパレット PNG など、
+復号時に警告が出る画像は `invalid_image` です。JSON Lines ではこれらの入力エラーや
+`invalid_json`、`invalid_choices`、`too_many_tokens` の後も次の行へ進みます。
+
+新しい `build/native.json` の `toolchain` に CMake が選んだコンパイラとリンカーの版・ハッシュ、
+Ninja が展開したコンパイル・リンクコマンドを記録します。パスやフラグを含むので手元に保管してください。
+メモリ確保の制限が厳しい環境で私有マップに失敗したときは `/proc/meminfo` の
+`CommitLimit` と `Committed_AS` を確認してください。
+
 Python からは `torifuda.runtime.classifier` を使い、`with classifier(Path(source)) as model:` の中で `model.decide(request)` を呼びます。`model`、`state`、`questions` と任意の `images` を渡すと、`model`、`answers`、`usage` が返ります。追跡 ID と丸め前確率は CLI が扱います。1 プロセスにつきモデルは一つとし、使い終わったら閉じます。
 
 PyTorch の既定の浮動小数点型は float32、既定デバイスは CPU にしてください。生成時と判定ごとに両方の設定を確認します。CPU・CUDA の autocast や別デバイスのコンテキストを抜け、既定の設定に戻してから再試行してください。処理中はプロセス全体の設定を変えないでください。
@@ -233,7 +245,7 @@ PyTorch の既定の浮動小数点型は float32、既定デバイスは CPU �
 uv run --frozen --offline python -m unittest discover -s tests -v
 ```
 
-次の 1 行目はビルドと対象 GPU が必要です。2 行目は検証と同意を済ませた原本も使い、文章と 2 枚の画像、参照コードとの符号化照合、キャッシュ切替、入力長の境界を確認します。
+次の 1 行目はビルドと対象 GPU が必要です。2 行目は検証と同意を済ませた原本も使い、文章と 2 枚の画像、同じトークナイザーとプロセッサーでの設問の組立て、キャッシュ切替、入力長の境界を確認します。
 
 ```bash
 uv run --frozen --offline python tests/native_smoke.py

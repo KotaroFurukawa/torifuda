@@ -215,6 +215,18 @@ Omit `--file` to keep the model loaded. `--warm` optionally prefetches expert pa
 | 1 | Setup, verification, inference or shutdown failed. Processing stops. |
 | 2 | At least one invalid request, or a command-line usage error. |
 
+Since 0.1.0 the CLI opens and reads `--file` and any `--image` once before loading the model.
+An unreadable request file stops the process (1). An unreadable image gives `invalid_image_file`,
+conflicting image sources give `invalid_images`, and files **over** 10 MiB now give
+`image_too_large` for both paths and data URLs (2). Decode warnings, including some palette
+PNG transparency tables, give `invalid_image`. JSON Lines continues after input errors such
+as `invalid_json`, `invalid_choices` or `too_many_tokens`.
+
+Inspect `toolchain` in a new `build/native.json` for CMake's compiler and linker selections,
+versions, hashes and Ninja's expanded compile and link commands. Keep the record local as
+flags and paths can contain private information. On a host with strict memory accounting,
+check `CommitLimit` and `Committed_AS` in `/proc/meminfo` if private mappings fail.
+
 The Python entry point is `with classifier(Path(source)) as model:` using `torifuda.runtime.classifier`. Call `model.decide(request)` with explicit `model`, `state`, `questions` and optional `images`. It returns `model`, `answers` and `usage`. Tracking and raw probabilities belong to the CLI. Use one classifier per process and close it after use.
 
 Keep PyTorch defaults at float32 on CPU. Open the classifier and call it outside CPU and CUDA autocast. Torifuda checks these settings at startup and before each decision. Exit any outer autocast or device context and restore the defaults before retrying. Do not change process-wide defaults during a call.
@@ -233,7 +245,7 @@ Run unit tests after syncing dependencies. They require no weights or GPU.
 uv run --frozen --offline python -m unittest discover -s tests -v
 ```
 
-The first command below needs a build and the target GPU. The second also needs verified weights and consent. It checks text, both images, reference encoding, cache transitions and context limits.
+The first command below needs a build and the target GPU. The second also needs verified weights and consent. It checks text, both images, question assembly with a shared tokenizer and processor, cache transitions and context limits.
 
 ```bash
 uv run --frozen --offline python tests/native_smoke.py
