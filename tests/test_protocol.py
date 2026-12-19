@@ -3,12 +3,13 @@
 import base64
 import io
 import json
+import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -65,6 +66,15 @@ class Fixed:
 
 
 class Decisions(unittest.TestCase):
+    def test_order_with_double_digit_ids(self):
+        request = body(12)
+        choices = request["questions"]["q"]["criteria"]
+        raw = dict.fromkeys(sorted(choices), 1 / 12)
+        self.assertEqual(list(raw)[:4], ["0", "1", "10", "11"])
+        self.assertEqual(result(request, {"q": raw}, 200, 0)["answers"]["q"]["choice"], "11")
+        with self.assertRaises(RuntimeError):
+            result(request, {"q": dict.fromkeys(map(str, range(12)), 1 / 12)}, 200, 0)
+
     def test_tie_follows_input_and_not_sorted_ids(self):
         for p, expected in ((0.5, "1"), (0.500001, "0")):
             choice = result(body(), {"q": {"0": p, "1": 1 - p}}, 40, 0)
@@ -280,6 +290,151 @@ class Interface(unittest.TestCase):
             )
             self.assertNotIn("ready", err.getvalue())
             start.assert_not_called()
+
+
+class FilePreflight(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "request"
+        self.cpu = self.enterContext(patch.object(cli, "check_cpu"))
+        self.torch = self.enterContext(patch("torifuda.cuda.load_torch"))
+        self.enterContext(patch.object(cli, "libraries", return_value=[]))
+        self.decode = self.enterContext(patch("base64.b64decode", wraps=base64.b64decode))
+        self.model = Mock(cpu_isa="avx2", format="bf16")
+        runtime = self.runtime = Mock()
+        runtime.classifier.return_value = nullcontext(self.model)
+        self.enterContext(patch.dict(sys.modules, {"torifuda.runtime": runtime}))
+
+    def invoke(self, data, *options):
+        self.path.write_bytes(data)
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            status = cli.main(["decide", "--source", ".", "--file", str(self.path), *options])
+        return status, list(map(json.loads, out.getvalue().splitlines())), err.getvalue()
+
+    def test_early_errors_and_precedence(self):
+        bad = body(id="a", questions={"ok": {"type": "noul"}, "bad": {"type": "choice"}})
+        missing = ("--image", str(self.path.with_name("missing")))
+        for request, args, reason in (
+            (body(id="a", unknown="private"), (), "invalid_request"),
+            (body(id="a", questions={}), (), "invalid_question"),
+            (body(id="a", questions={"x": {"type": "invalid"}}), (), "invalid_question"),
+            (body(id="a", questions={"x": {"type": "score", "criteria": ["x"]}}), (), "invalid_choices"),
+            (
+                body(id="a", questions={"x": {"type": "noul", "criteria": {"yes": "x"}}}),
+                (),
+                "invalid_choices",
+            ),
+            (bad, (), "invalid_choices"),
+            (bad, missing, "invalid_image_file"),
+            (dict(bad, images=[]), missing, "invalid_images"),
+            (dict(bad, images=None), (), "invalid_images"),
+            (dict(bad, images=["u", "v"]), (), "invalid_images"),
+            (dict(bad, images=[False]), (), "invalid_choices"),
+            (body(id="a", images=[{}]), (), "invalid_image"),
+            (body(id="a", images=["file.png"]), (), "invalid_image"),
+            (body(id="a", images=[MIME["PNG"]]), (), "invalid_image"),
+            (body(id="a", state="<|im_start|>", images=[MIME["PNG"] + "???"]), (), "invalid_image"),
+            (body(id="a", images=[MIME["PNG"] + "abc"]), (), "invalid_image"),
+            (body(id="a", images=[MIME["JPEG"] + "ab=c"]), (), "invalid_image"),
+            (body(id="a", images=[uri(b"x" * (IMAGE_LIMIT + 1))]), (), "image_too_large"),
+        ):
+            with self.subTest(reason=reason, args=args):
+                self.assertEqual(
+                    self.invoke(encode(request), *args), (2, [{"line": 1, "id": "a", "error": reason}], "")
+                )
+        for data, reason in ((b"{", "invalid_json"), (encode(dict(bad, id=None)), "invalid_id")):
+            self.assertEqual(self.invoke(data, *missing), (2, [{"line": 1, "error": reason}], ""))
+        self.cpu.assert_not_called()
+        self.torch.assert_not_called()
+        self.runtime.classifier.assert_not_called()
+        self.decode.assert_not_called()
+
+    def test_single_snapshot_and_late_errors(self):
+        red = HERE / "examples/red.png"
+        inline = image_url(red)
+        joint = body(id="tag", questions={"b": {"type": "noul"}, "a": {"type": "noul"}})
+        raw = {q: {"true": 0.6, "false": 0.4} for q in joint["questions"]}
+
+        def classify(request):
+            validate(request)
+            for image in request.get("images", []):
+                read_image(image)
+            return result(request, raw, 129, 64 if request.get("images") else 0), raw
+
+        self.model.classify.side_effect = classify
+        opened = []
+        original = Path.open
+
+        def record(path, *a, **kw):
+            if a == ("rb",):
+                opened.append(path)
+            return original(path, *a, **kw)
+
+        broken = self.path.with_name("truncated.png")
+        broken.write_bytes(red.read_bytes()[:40])
+        for images, args, error in (
+            ([], (), None),
+            ([inline], (), None),
+            ([inline], ("--image", str(red)), None),
+            ([image_url(broken)], ("--image", str(broken)), "invalid_image"),
+            ([uri(b"broken")], (), "invalid_image"),
+            ([picture((201, 1))], (), "image_dimensions"),
+        ):
+            request = dict(joint, images=images)
+            data = encode(joint if args else request)
+            del request["id"]
+            opened.clear()
+            for mock in (self.cpu, self.torch, self.runtime.classifier, self.model.classify, self.decode):
+                mock.reset_mock()
+            with patch.object(Path, "open", record):
+                status, (item,), err = self.invoke(data, *args)
+            self.assertEqual(opened, [self.path, Path(args[1])] if args else [self.path])
+            self.assertEqual(self.decode.call_count, len(images))
+            self.cpu.assert_called_once()
+            self.torch.assert_called_once()
+            self.runtime.classifier.assert_called_once()
+            self.model.classify.assert_called_once_with(request)
+            self.assertEqual(
+                json.loads(err), {"ready": True, "cpu_isa": "avx2", "libraries": [], "format": "bf16"}
+            )
+            if error:
+                self.assertEqual((status, item), (2, {"id": "tag", "line": 1, "error": error}))
+            else:
+                self.assertEqual(status, 0)
+                self.assertEqual(list(item["answers"]), ["b", "a"])
+                self.assertEqual(
+                    item, dict(result(request, raw, 129, 64 if images else 0), raw=raw, id="tag")
+                )
+
+    def test_valid_base64_passes_without_decoding(self):
+        for payload in ("AQ==", "AQI=", "AQID", "AQID==="):
+            with self.subTest(payload=payload):
+                request = body(images=[MIME["PNG"] + payload])
+                out = io.StringIO()
+                (row,) = cli.requests(io.BytesIO(encode(request)), out, single=True)
+                self.assertEqual(row, (1, {}, request))
+                self.assertFalse(out.getvalue())
+        self.decode.assert_not_called()
+
+    def test_json_lines_remains_incremental(self):
+        first = encode(body(id="bad", questions={}))
+        second = encode(body(id="good"))
+        stream = io.BytesIO(first + second)
+        output = io.StringIO()
+        fixed = Fixed()
+
+        def classify(request):
+            if not fixed.records:
+                self.assertEqual(stream.tell(), len(first))
+            else:
+                self.assertEqual(
+                    json.loads(output.getvalue()), {"line": 1, "id": "bad", "error": "invalid_question"}
+                )
+            return fixed.classify(request)
+
+        self.model.classify.side_effect = classify
+        self.assertEqual(cli.serve(self.model, stream, output), 2)
+        self.assertEqual([json.loads(s)["id"] for s in output.getvalue().splitlines()], ["bad", "good"])
+        self.assertEqual(len(fixed.records), 2)
 
 
 class Images(unittest.TestCase):

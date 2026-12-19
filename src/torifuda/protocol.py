@@ -5,6 +5,7 @@ import binascii
 import io
 import json
 import math
+import re
 import struct
 import warnings
 import zlib
@@ -150,7 +151,7 @@ def image_url(path):
     raise Invalid("invalid_image")
 
 
-def read_image(uri):
+def _image_header(uri):
     if not isinstance(uri, str):
         raise Invalid("invalid_image")
     for fmt, prefix in MIME.items():
@@ -158,11 +159,35 @@ def read_image(uri):
             break
     else:
         raise Invalid("invalid_image")
-    payload = uri[len(prefix) :]
-    if len(payload) > 4 * ((IMAGE_LIMIT + 2) // 3):
+    if len(uri) - len(prefix) > 4 * ((IMAGE_LIMIT + 2) // 3):
         raise Invalid("image_too_large")
+    return fmt, len(prefix)
+
+
+_BASE64 = re.compile(r"([A-Za-z0-9+/]+)=*")
+
+
+def _preflight(request):
+    """Check one CLI snapshot. Full validation still runs at the model boundary."""
+    validate(request)
+    for uri in request.get("images", []):
+        _, start = _image_header(uri)
+        match = _BASE64.fullmatch(uri, start)
+        if not match:
+            raise Invalid("invalid_image")
+        digits = match.end(1) - start
+        # Python 3.12 accepts trailing padding after complete four-character groups.
+        remainder = digits % 4
+        if remainder == 1 or (remainder and len(uri) - match.end(1) != 4 - remainder):
+            raise Invalid("invalid_image")
+        if digits * 3 // 4 > IMAGE_LIMIT:
+            raise Invalid("image_too_large")
+
+
+def read_image(uri):
+    fmt, start = _image_header(uri)
     try:
-        data = base64.b64decode(payload, validate=True)
+        data = base64.b64decode(uri[start:], validate=True)
     except (binascii.Error, ValueError) as exc:
         raise Invalid("invalid_image") from exc
     if len(data) > IMAGE_LIMIT:

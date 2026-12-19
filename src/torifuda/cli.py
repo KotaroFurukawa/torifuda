@@ -26,7 +26,7 @@ def lines(stream, single):
 
 
 def requests(stream, output, *, single=False, image=None):
-    from .protocol import MODEL, Invalid, image_url, parse
+    from .protocol import MODEL, Invalid, _preflight, image_url, parse
 
     for line, data in enumerate(lines(stream, single), 1):
         tracking = {}
@@ -44,6 +44,8 @@ def requests(stream, output, *, single=False, image=None):
                 if "images" in request:
                     raise Invalid("invalid_images")
                 request["images"] = [image_url(image)]
+            if single:
+                _preflight(request)
         except Invalid as exc:
             emit(output, {**tracking, "error": str(exc), "line": line})
             yield None
