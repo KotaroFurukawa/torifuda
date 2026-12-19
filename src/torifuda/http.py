@@ -239,8 +239,9 @@ class Server(ThreadingMixIn, HTTPServer):
                 self.failed = True
                 self.reject_pending()
 
-        self.server_activate()
+        # Linux checks reuse again at listen() after a same-port restart.
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_activate()
         if self.stopping:
             return
         listener = threading.Thread(target=listen)
