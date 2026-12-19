@@ -26,12 +26,15 @@ def extra_available(q4):
     unused = cuda.memory_reserved() - cuda.memory_allocated()
     if free + unused < 2048 * 2**20:
         return False
-    # After a long request, many small cached blocks may be unable to serve
-    # one contiguous 1,080 MiB Q4 allocation. Return them before deciding.
-    if q4 and free < 1600 * 2**20:
+    # A fresh 1,200 MiB BF16 block can fit without an allocator retry
+    # while leaving less than 512 MiB free. Reclaim unused blocks in that
+    # interval only. Below 1,200 MiB, reuse or retry is already necessary.
+    # Q4 keeps its existing 1,600 MiB threshold for a 1,080 MiB block.
+    minimum = (1600 if q4 else 1200 + 512) * 2**20
+    if free < minimum and (q4 or free >= 1200 * 2**20):
         cuda.empty_cache()
         free, _ = cuda.mem_get_info()
-        return free >= 1600 * 2**20
+        return free >= minimum
     return True
 
 

@@ -224,6 +224,34 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(experts.extra_available(True))
         cuda.empty_cache.assert_not_called()
 
+    def test_bf16_extra_cache_headroom(self):
+        experts = importlib.import_module("torifuda.experts")
+        cuda = experts.torch.cuda
+        mib = 1 << 20
+        cuda.memory_allocated.return_value = 9430 * mib
+        cuda.memory_reserved.return_value = 10226 * mib
+        observed = 1275 * mib + 640 * 1024
+        for initial, reclaimed, expected in (
+            (observed, 2050 * mib, True),
+            (observed, 1712 * mib - 1, False),
+            (1712 * mib - 1, 1712 * mib, True),
+        ):
+            with self.subTest(initial=initial, reclaimed=reclaimed):
+                cuda.empty_cache = Mock()
+                cuda.mem_get_info.side_effect = [(initial, 0), (reclaimed, 0)]
+                self.assertEqual(experts.extra_available(False), expected)
+                cuda.empty_cache.assert_called_once_with()
+        cuda.memory_reserved.return_value = 10600 * mib
+        cuda.empty_cache = Mock()
+        cuda.mem_get_info.side_effect = [(1200 * mib, 0), (2000 * mib, 0)]
+        self.assertTrue(experts.extra_available(False))
+        cuda.empty_cache.assert_called_once_with()
+        cuda.empty_cache.reset_mock()
+        cuda.mem_get_info.side_effect = [(1200 * mib - 1, 0), (1712 * mib, 0)]
+        self.assertTrue(experts.extra_available(False))
+        self.assertTrue(experts.extra_available(False))
+        cuda.empty_cache.assert_not_called()
+
     def test_only_extra_cache_oom_is_optional(self):
         class MockOOM(RuntimeError):
             pass
