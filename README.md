@@ -286,7 +286,9 @@ Leave the `with` block after a failed inference or initialization. Python preser
 
 ## Test and troubleshoot
 
-Run unit tests after syncing dependencies. They require no weights or GPU.
+Run the CPU tests after syncing dependencies. They require no weights or GPU.
+The [HTTP tests](HTTP.md#lifecycle) start child processes on temporary 127.0.0.1 ports
+and include a ten-second upload timeout.
 
 ```bash
 uv run --frozen --offline python -m unittest discover -s tests -v

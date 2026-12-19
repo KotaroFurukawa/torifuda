@@ -285,7 +285,9 @@ PyTorch の既定の浮動小数点型は float32、既定デバイスは CPU �
 
 ## 試験とトラブル対応
 
-依存の同期後、重みや GPU を使わずに単体試験を実行できます。
+依存の同期後、重みや GPU を使わずに CPU 試験を実行できます。
+[HTTP 試験](HTTP.ja.md#運転と停止)では 127.0.0.1 の一時ポートを使う子プロセスを起動し、
+10 秒の送信期限も確認します。
 
 ```bash
 uv run --frozen --offline python -m unittest discover -s tests -v

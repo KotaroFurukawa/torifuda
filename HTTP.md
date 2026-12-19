@@ -64,11 +64,25 @@ Use the CLI for raw probabilities. We omit unverified features such as structure
 
 ## Lifecycle
 
-The listener accepts up to eight simultaneous connections with one request each.
-Uploads have ten seconds. Four bodies can wait in FIFO order after upload. Excess work gets
-503 or a closed connection. The owner thread loads, runs and closes one model. A 120-second
-wait returns 504 and cancels queued work. A running decision finishes even after a timeout or
-disconnect. Do not assume a disconnected request was cancelled. Stop with Ctrl+C or SIGTERM.
-Shutdown drains the running decision and rejects queued work. A fatal decision failure returns
-500 when possible and stops the process. Check the GPU before restarting. Use `--port 0` to
-choose a free port and read the value on stderr.
+Torifuda reserves the loopback port before loading Torch and starts listening after model
+setup and any `--warm` prefetch. Wait for the JSON `ready` line on stderr. With `--port 0`,
+use the port in that line. One thread loads the model, runs one decision at a time and closes it.
+
+| Stage | Limit and behavior |
+|---|---|
+| Connections | Eight at once, one request per connection. An extra connection may get a 503 with an empty body or disconnect. |
+| Upload | Ten seconds in total from the start of request handling, including headers, plus a ten-second idle timeout. A body timeout gives 408 `upload_timeout` when a reply is possible. An early EOF gives 400 `incomplete_body`. A timeout before the body can simply close the connection. |
+| Queue | Four complete bodies can wait in order of admission. A full queue gives 503 with `{"error":"unavailable"}`. Handle a disconnect even when expecting JSON. |
+| Response | The 120-second budget starts at queue admission and includes the decision. Expiry gives 504 `decision_timeout` and releases any queued body and slot. |
+
+The owner checks for a stop and checks the monotonic deadline under the queue lock just after
+dequeue. Passing this check starts the decision, including input validation. A running decision
+finishes once even after timeout, disconnect or shutdown. Disconnecting alone does not cancel
+queued work. Retrying can run the same decision again.
+
+Stop with Ctrl+C or SIGTERM. During startup the server checks for a stop after imports,
+after classifier setup and between prefetch tensors. Verification, model loading or a tensor
+read already in progress can delay exit. A stop observed during startup suppresses `ready`.
+Shutdown rejects queued work with 503, drains the active decision and waits for handlers to
+close. A fatal decision failure gives 500 when possible and stops the process. Check the GPU
+before restarting.
