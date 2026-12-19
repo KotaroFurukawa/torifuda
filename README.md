@@ -10,21 +10,21 @@ English · [日本語](README.ja.md)
 
 | Requirement | Tested configuration and limits |
 |---|---|
-| System | Linux x86-64, Xeon Silver 4108, Skylake AVX-512 instructions enabled by the OS. About 93 GiB of RAM on the test machine. Minimum RAM is unknown. |
+| System | Linux x86-64 with AVX2 and FMA. Tested on a Xeon Silver 4108 with AVX-512. About 93 GiB of RAM on the test machine. Minimum RAM is unknown. |
 | GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup checks for 11 GiB free as a precaution. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
-| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. No AVX2-only mode, Q8 weights, video, multiple images, batching or text generation. |
+| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. No Q8 weights, video, multiple images, batching or text generation. |
 
 The classifier uses local files and CPU memory. Keep the selected model directory available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
 
 ## Get the source
 
-Choose one route. If you followed the release announcement and already have Torifuda and Strata, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
+Choose one route. If you already have this development revision of Torifuda and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
 
 ### From `torifuda.tar`
 
-Check the SHA-256 and commit against the release announcement. In a directory where `torifuda-0.1.0` does not already exist, run `tar -xkf torifuda.tar`. All files, including `STRATA_REVISION`, go into **`torifuda-0.1.0/`**. Run `cd ./torifuda-0.1.0` to enter it.
+Check the SHA-256 and commit against the archive creator's record. This development archive uses the same directory name as the initial release. Its checksum will differ. In a directory where `torifuda-0.1.0` does not already exist, run `tar -xkf torifuda.tar`. All files, including `STRATA_REVISION`, go into **`torifuda-0.1.0/`**. Run `cd ./torifuda-0.1.0` to enter it.
 
 The archive omits the Strata sources. To get the pinned revision in a new sibling directory, run the following from the extracted Torifuda directory. Continue to [Build Torifuda](#build-torifuda) once the checkout succeeds.
 
@@ -91,6 +91,20 @@ The build checks CMake's selection, the headers in Ninja's dependency log, the a
 
 An isolated runtime can carry the matching Python package, `build/native.json` and both `.so` files under the recorded `build/<directory>/`, without Git, `native/` or Strata sources. Use trusted files. The checks detect inconsistent copies and stale builds. They do not authenticate a distribution.
 
+### CPU selection
+
+`build`, `doctor`, `decide` and `serve` accept `--cpu-isa auto|avx2|avx512`. Python accepts `classifier(Path(source), cpu_isa="avx2")`. The default `auto` checks Linux CPU and OS flags across cores before loading native code. It uses AVX-512 when supported and built, otherwise AVX2. The minimum flags are `pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma`. AVX-512 additionally requires `avx512f avx512bw avx512cd avx512dq avx512vl`. Unsupported explicit selections fail at startup.
+
+A default build on a compatible AVX-512 machine includes both implementations. `build --cpu-isa avx512` explicitly requests this pair. `build --cpu-isa avx2` builds just the AVX2 path. Use the same Strata source option as above. `doctor` reports the hardware choice. `doctor --runtime-only` reports the selected `cpu` and `built` paths. Check `cpu_isa` and `format` in the ready message on stderr or on the Python classifier. HTTP clients cannot override them.
+
+```bash
+uv run --frozen --offline torifuda doctor --runtime-only --cpu-isa avx2
+uv run --frozen --offline python tests/isa_smoke.py --cpu-isa avx2
+uv run --frozen --offline torifuda decide --cpu-isa avx2 --source "$CLEF2_SRC" --file example.json
+```
+
+Run the last example after BF16 verification. For Q4, use `--format q4 --source "$CLEF2_Q4"`. Both CPU paths stage rows. Both also handle a share of eligible BF16 projections up to 768 input tokens, using the GPU reduction order. Q4 projections run on the GPU. The converter uses PyTorch and CUDA independently of the native build. CPU selection applies to Torifuda’s own native code. Third-party libraries manage their own instruction dispatch. Forced AVX2 on a machine with AVX-512 leaves hardware without AVX-512 untested.
+
 ### Create a source archive from Git
 
 Run this in a synced Torifuda clone with a new output path. The helper packages the committed HEAD under `torifuda-<version>/` using the version in that commit’s `pyproject.toml`. It writes the Strata gitlink as a full commit ID followed by LF in `STRATA_REVISION`. A Git checkout takes its pin from HEAD even if a revision file is present.
@@ -152,7 +166,7 @@ Each startup compares revision, resolved path, device, inode, size and timestamp
 
 ### Optional local Q4
 
-The default is BF16. Q4 saves space and reduces transfers. Quantization can change probabilities, rankings and answers. Check it with your own labelled examples before use. Run the build and the BF16 verification above, including the code review and consent step. Use the same locked CUDA environment, the GPU on its own, and a **new** directory outside the source. Its parent must exist. Allow another 65,847,590,097 bytes plus filesystem overhead and free space for normal operation. A Q4-only installation still needs substantial CPU memory and the same GPU.
+The default is BF16. Q4 saves space and reduces transfers. Quantization can change probabilities, rankings and answers. Check it with your own labelled examples before use. Run the build and the BF16 verification above, including the code review and consent step. Use the same locked CUDA environment, the GPU on its own, and a **new** directory outside the source and the Git tree. Its parent must exist. Allow another 65,847,590,097 bytes plus filesystem overhead and free space for normal operation. A Q4-only installation still needs substantial CPU memory and the same GPU.
 
 ```bash
 export CLEF2_Q4=/path/to/new-clef2-q4
@@ -299,4 +313,4 @@ Keep suspected vulnerabilities out of public issues. Use **Security → Report a
 
 Copyright © 2026 KotaroFurukawa. Torifuda's original code, documentation and examples use the [MIT License](LICENSE). The Qwen4 tokenization pattern uses [Apache-2.0](LICENSES/clef-2-LICENSE.txt). See [third-party notices](THIRD_PARTY_NOTICES.md) for the sources and changes.
 
-Torifuda is an independent project. The maintainer handles Torifuda reports and checks whether a problem also occurs upstream before contacting other projects. AI coding agents assisted with implementation and testing. Validation included regression tests, text and image comparisons and a continuous one-hour run on an RTX 3060. A separate AI agent reviewed the code and evidence.
+Torifuda is an independent project. The maintainer handles Torifuda reports and checks whether a problem also occurs upstream before contacting other projects. AI coding agents assisted with implementation and testing. For the initial release, validation included regression tests, text and image comparisons and a continuous one-hour run on an RTX 3060. A separate AI agent reviewed the initial release code and evidence. That review excludes subsequent changes.

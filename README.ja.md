@@ -10,21 +10,21 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 | 項目 | 確認した構成と制約 |
 |---|---|
-| ホスト | Linux x86-64、Xeon Silver 4108。OS で Skylake AVX-512 相当の命令が使えること。試験機の RAM は約 93 GiB。最低容量は未確定です。 |
+| ホスト | AVX2・FMA 対応の Linux x86-64。試験機は AVX-512 搭載の Xeon Silver 4108。試験機の RAM は約 93 GiB。最低容量は未確定です。 |
 | GPU | 可視の sm_86 を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB の空きが必要です。他の GPU 利用は止めておきます。 |
 | ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
 | 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
-| 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。AVX2 のみの環境、Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
+| 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
 
 ローカルファイルと CPU メモリを使います。判定中は選んだモデルをその場所に置いてください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
 
 ## ソースの準備
 
-次のどちらかを選びます。公開案内に従って Torifuda と Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
+次のどちらかを選びます。この開発版の Torifuda と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
 
 ### `torifuda.tar` を使う場合
 
-公開案内の SHA-256 とコミットを照合します。`torifuda-0.1.0` がまだ存在しない場所で `tar -xkf torifuda.tar` を実行すると、`STRATA_REVISION` を含むすべてのファイルが **`torifuda-0.1.0/`** に入ります。`cd ./torifuda-0.1.0` で移動してください。
+作成元の SHA-256 とコミットを照合します。開発版は公開初版と同じディレクトリ名を使います。初版のハッシュを流用しないでください。`torifuda-0.1.0` がまだ存在しない場所で `tar -xkf torifuda.tar` を実行すると、`STRATA_REVISION` を含むすべてのファイルが **`torifuda-0.1.0/`** に入ります。`cd ./torifuda-0.1.0` で移動してください。
 
 Strata のソースは同梱していません。隣に固定版の Strata を新しく用意する場合は、展開した Torifuda のディレクトリから次を実行します。成功したら[構築手順](#torifuda-を構築する)へ進んでください。
 
@@ -91,6 +91,20 @@ uv run --frozen --offline torifuda build --strata-source "$PWD/../Strata"
 
 隔離実行用には、対応する Python パッケージ、`build/native.json` と、その記録が指す `build/<directory>/` の `.so` 2 本を配置できます。Git、`native/`、Strata ソースは不要です。信頼できるファイルを使用してください。照合では取り違えや再構築の漏れを検知します。配布元の真正性は保証できません。
 
+### CPU 命令の選択
+
+`build`、`doctor`、`decide`、`serve` では `--cpu-isa auto|avx2|avx512`、Python では `classifier(Path(source), cpu_isa="avx2")` で選べます。既定の `auto` は、ネイティブコードのロード前に Linux で全コアに共通する CPU・OS のフラグを確認します。AVX-512 を利用可能でビルド済みならそれを選び、それ以外は AVX2 を使います。最低限必要なフラグは `pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma` です。AVX-512 ではさらに `avx512f avx512bw avx512cd avx512dq avx512vl` が必要です。明示した経路が使えないと起動時に止まります。
+
+対応する AVX-512 機での通常ビルドは両方の実装を含みます。`build --cpu-isa avx512` でも両方を指定できます。`build --cpu-isa avx2` は AVX2 のみ構築します。Strata の指定は上記に従います。`doctor` はハードウェアに基づく選択を、`doctor --runtime-only` は選択した `cpu` と構築済みの `built` を返します。実際の経路と重みは標準エラーの起動通知か Python の classifier の `cpu_isa` と `format` で確認できます。HTTP クライアントからは変更できません。
+
+```bash
+uv run --frozen --offline torifuda doctor --runtime-only --cpu-isa avx2
+uv run --frozen --offline python tests/isa_smoke.py --cpu-isa avx2
+uv run --frozen --offline torifuda decide --cpu-isa avx2 --source "$CLEF2_SRC" --file example.json
+```
+
+最後の例は BF16 を検証してから実行してください。Q4 の場合は `--format q4 --source "$CLEF2_Q4"` を使います。どちらの CPU 経路も転送準備と、入力が 768 トークン以下の BF16 で条件を満たす一部の射影を担当します。積和と加算は GPU の順序に揃えています。Q4 の射影は GPU が行います。変換は PyTorch と CUDA を使い、ネイティブビルドに依存しません。CPU の指定が効くのは Torifuda 自身のネイティブコードです。依存ライブラリは各自で命令を選びます。AVX-512 搭載機で AVX2 を強制する試験を行い、AVX-512 非搭載機の実機確認は残っています。
+
 ### Git からソースアーカイブを作る
 
 依存を同期した Torifuda の clone で、新しい出力先を指定します。コミット済みの HEAD を、そのコミットの `pyproject.toml` に記載した版に応じて `torifuda-<version>/` にまとめます。`STRATA_REVISION` には Strata の gitlink から完全なコミット ID と末尾の LF を書き込みます。Git 作業ツリーでは版ファイルがあっても HEAD の gitlink が優先されます。
@@ -152,7 +166,7 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-co
 
 ### ローカル Q4 を使う場合
 
-既定は BF16 です。Q4 にすると保存量と転送量が減ります。量子化で確率・順位・回答が変わる場合があります。使う前に、用途に合わせた正答付きの例で評価してください。上のビルドと BF16 原本の検証、コードの確認と同意を済ませ、同じ CUDA 環境で GPU を専用に使います。出力先は原本の外で親ディレクトリがある**未作成のパス**にします。追加で 65,847,590,097 バイトに加え、ファイルシステムの管理領域や通常動作用の空きが必要です。変換後も大容量の CPU メモリと同じ GPU が必要です。
+既定は BF16 です。Q4 にすると保存量と転送量が減ります。量子化で確率・順位・回答が変わる場合があります。使う前に、用途に合わせた正答付きの例で評価してください。上のビルドと BF16 原本の検証、コードの確認と同意を済ませ、同じ CUDA 環境で GPU を専用に使います。出力先は原本と Git 作業ツリーの外で親ディレクトリがある**未作成のパス**にします。追加で 65,847,590,097 バイトに加え、ファイルシステムの管理領域や通常動作用の空きが必要です。変換後も大容量の CPU メモリと同じ GPU が必要です。
 
 ```bash
 export CLEF2_Q4=/path/to/new-clef2-q4
@@ -298,4 +312,4 @@ uv run --frozen --offline python tests/model_smoke.py "$CLEF2_SRC" -v
 
 Copyright © 2026 KotaroFurukawa。Torifuda 独自のコード・文書・例は [MIT ライセンス](LICENSE)、Qwen4 のトークン分割規則は [Apache-2.0](LICENSES/clef-2-LICENSE.txt) です。出典と変更点は[第三者表示](THIRD_PARTY_NOTICES.md)に記載しています。
 
-Torifuda は独立したプロジェクトです。報告は Torifuda 側で受け付け、上流でも再現するかを確認してから、必要に応じて保守担当者が連絡します。実装と試験には AI コーディングエージェントを利用しました。回帰試験、文章・画像の判定比較、RTX 3060 での 1 時間連続運転を実施し、別の AI エージェントがコードと検証記録をレビューしました。
+Torifuda は独立したプロジェクトです。報告は Torifuda 側で受け付け、上流でも再現するかを確認してから、必要に応じて保守担当者が連絡します。実装と試験には AI コーディングエージェントを利用しました。初版では回帰試験、文章・画像の判定比較、RTX 3060 での 1 時間連続運転を実施し、別の AI エージェントがコードと検証記録をレビューしました。公開後の変更はこのレビューの対象外です。
