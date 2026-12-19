@@ -249,7 +249,7 @@ Omit `--file` to keep the model loaded. `--warm` optionally prefetches expert pa
 - The CLI defaults `model` to `Cloudflare/clef-2`. `state` is required. Use a string (possibly empty), a JSON object or an array. The pinned encoder renders structured values with sorted keys, compact separators and Unicode preserved. The optional tracking `id` is a printable string of 1–128 characters and stays outside the model. Question names, instructions, option IDs and descriptions must be nonblank strings. Omitted instructions default to the question ID. Duplicate keys, unknown fields, arrays of requests, nonfinite numbers and reserved tokens in model inputs are rejected.
 - For `--file`, pass `--image` or include `images` in JSON. Never combine them. For JSON Lines, omit `images`, use `[]` or send one string in the array starting with `data:image/png;base64,` or `data:image/jpeg;base64,` followed by the Base64 payload. JSON cannot request local paths or network URLs.
 - The limits are 16 MiB of JSON before LF, 10 MiB per decoded image file, 24 million pixels and 200:1 aspect ratio in either direction. Only still PNG/JPEG files matching their declared format are supported. Images are EXIF-oriented, converted to RGB and resized with bicubic interpolation to a 32-pixel grid. Up to 384 image tokens count toward the 4,096-token total including question and options. Overlong requests are rejected without truncation.
-- The encoder sorts option IDs. The largest full-precision probability wins, with input order breaking exact ties. `answers` gives `confidence` and `probabilities` rounded to four decimal places. `raw` contains all unrounded probabilities. `usage.input_tokens` includes `image_tokens` and `output_tokens` is zero.
+- For `choice`, the encoder sorts IDs as strings (for example, `"10"` before `"2"`). The largest unrounded probability wins, with input order breaking exact ties. `score` uses the supplied level order starting at 0. `noul` uses `true`, then `false`. Where present, `confidence` and `probabilities` in `answers` are rounded to four decimal places. `raw` contains all unrounded probabilities. `usage.input_tokens` includes `image_tokens` and `output_tokens` is zero.
 - Invalid rows return a fixed error code and a one-based line number, plus a validated `id` when available. The reader drains oversized rows and continues. For example, a repeated key on the second line produces this response.
 
 ```json
@@ -268,6 +268,17 @@ conflicting image sources give `invalid_images`, and files **over** 10 MiB now g
 `image_too_large` for both paths and data URLs (2). Decode warnings, including some palette
 PNG transparency tables, give `invalid_image`. JSON Lines continues after input errors such
 as `invalid_json`, `invalid_choices` or `too_many_tokens`.
+
+For `decide --file`, after the environment check, the CLI checks JSON syntax and `id`,
+then image source conflicts and the local image file. It now also checks the request
+structure, question count, image list, questions and options, then the data URL prefix,
+Base64 syntax and size before CPU selection or model loading. These errors return one
+JSON line and exit 2 without `ready`, even if CPU or model setup would also fail.
+For example, two images take precedence over bad options, while bad options take
+precedence over a malformed URL in a one-item list. The model still validates the
+request, checks reserved tokens and token limits, and decodes and verifies images
+(including dimensions). A truncated file with a valid signature can fail after
+`ready`. JSON Lines still loads the model first and processes one line at a time.
 
 Inspect `toolchain` in a new `build/native.json` for CMake's compiler and linker selections,
 versions, hashes and Ninja's expanded compile and link commands. Keep the record local as
@@ -302,6 +313,14 @@ The first command below needs a build and the target GPU. The second also needs 
 uv run --frozen --offline python tests/native_smoke.py
 uv run --frozen --offline python tests/model_smoke.py "$CLEF2_SRC" -v
 ```
+
+`tests/isa_smoke.py` checks BF16 staging through all 256 expert rows and compares
+CPU and GPU projections. Run it for each supported `--cpu-isa`. The model test
+checks the requested CPU path before importing PyTorch. It compares short, long
+and repeated decisions with the optional cache disabled and with a simulated
+allocation failure. The normal test also works when no extra slots are available.
+On a dedicated setup with sufficient VRAM, add `--require-extra` to require the
+return of 5 BF16 or 16 Q4 slots on a short request after 4,096 tokens.
 
 For the GPU failure tests without weights, follow the build instructions in [native_lifecycle.cpp](tests/native_lifecycle.cpp) and run `"$BUILD/lifecycle"`. Set `BUILD` to the absolute path under `build/` selected by `directory` in `build/native.json`. The test executable simulates CUDA failures and checks rollback and reinitialization. Set `CUDART` to the absolute file path in `cuda.library` in `build/native.json`.
 

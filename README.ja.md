@@ -248,7 +248,7 @@ uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --warm
 - CLI での `model` の既定値は `Cloudflare/clef-2` です。`state` は必須で、空文字列を含む文字列、JSON オブジェクトまたは配列を使えます。構造化データは固定版の規則でキーを整列し、区切りに空白を入れず、Unicode を保って表記します。任意の追跡用 `id` は印字可能な 1〜128 文字で、モデルには渡しません。設問名、指示、候補 ID と説明には空白以外の文字が必要です。指示を省略すると設問 ID を使います。キーの重複、未知フィールド、リクエスト配列、非有限値、モデル入力中の予約トークンは拒否します。
 - `--file` では `--image` と JSON 内の `images` のどちらか一方だけを使います。JSON Lines では `images` を省略するか、空配列 `[]`、または `data:image/png;base64,` か `data:image/jpeg;base64,` で始まる Base64 データ URL 1 個の配列を渡します。JSON 内のパスや外部 URL は開きません。
 - JSON は LF を除いて 16 MiB、Base64 復号後の画像ファイルは 10 MiB、2,400 万画素、長辺と短辺の比は 200 倍までです。形式の合う静止 PNG/JPEG に限ります。EXIF の向きを補正し、RGB に変換し、32 画素単位の格子に合わせてバイキュービック補間で拡大縮小します。画像は最大 384 トークンで、設問・候補を含む合計は 4,096 トークンまでです。超過時は切り詰めず拒否します。
-- 候補は ID 昇順で符号化し、丸め前確率が最大の候補を選びます。完全同点なら入力の記載順を優先します。`answers` の `confidence` と `probabilities` は小数 4 桁に丸めます。`raw` は全候補の丸め前の値です。`usage.input_tokens` は `image_tokens` を含み、`output_tokens` は 0 です。
+- `choice` は候補 ID を文字列の昇順（例では `"10"` が `"2"` より先）で符号化し、丸め前確率が最大の候補を選びます。完全同点なら入力の記載順を優先します。`score` は指定した段階順で 0 始まり、`noul` は `true`、`false` の順です。`answers` に含まれる `confidence` と `probabilities` は小数 4 桁に丸めます。`raw` は全候補の丸め前の値です。`usage.input_tokens` は `image_tokens` を含み、`output_tokens` は 0 です。
 - 不正行には固定のエラーコード、1 始まりの行番号、取得できた場合は検証済みの `id` を返します。長すぎる行も末尾まで読み捨てて次へ進みます。2 行目でキーが重複したときの応答例です。
 
 ```json
@@ -267,6 +267,14 @@ uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --warm
 `image_too_large` に変更しました（終了 2）。一部の透過度テーブル付きパレット PNG など、
 復号時に警告が出る画像は `invalid_image` です。JSON Lines ではこれらの入力エラーや
 `invalid_json`、`invalid_choices`、`too_many_tokens` の後も次の行へ進みます。
+
+`decide --file` では環境の検査後、JSON 構文と `id`、画像指定の競合、ローカル画像ファイルを確認します。
+続いてリクエストの構造、設問数、画像配列、各設問と候補、データ URL の接頭辞と Base64 の書式・サイズも
+CPU 選択とモデル読込みの前に検査するようになりました。ここで不備があれば、CPU やモデルの準備にも
+問題があっても `ready` を出さずにエラーを JSON で 1 行返し、終了 2 になります。例えば画像が 2 件なら
+候補の不備より先に拒否し、画像が 1 件なら URL の不備より先に候補を検査します。判定時にも入力を検証し、
+予約トークンやトークン数の検査、画像の復号と寸法などの確認を行います。先頭の識別情報が正しくても
+途中で切れた画像は `ready` の後に拒否されることがあります。JSON Lines ではモデルを先に読み込み、1 行ずつ処理します。
 
 新しい `build/native.json` の `toolchain` に CMake が選んだコンパイラとリンカーの版・ハッシュ、
 Ninja が展開したコンパイル・リンクコマンドを記録します。パスやフラグを含むので手元に保管してください。
@@ -301,6 +309,13 @@ uv run --frozen --offline python -m unittest discover -s tests -v
 uv run --frozen --offline python tests/native_smoke.py
 uv run --frozen --offline python tests/model_smoke.py "$CLEF2_SRC" -v
 ```
+
+`tests/isa_smoke.py` は BF16 で全 256 行の転送を検査し、CPU と GPU の射影を比較します。
+対応する `--cpu-isa` ごとに実行してください。実モデル試験では指定された CPU 経路を PyTorch の
+読込み前に確認します。追加キャッシュを無効にした場合と追加分の確保失敗を模擬した場合について、
+短文・長文・再訪時の結果を通常時と照合します。通常時に追加枠がない環境でも試験できます。
+VRAM に余裕のある専用機で `--require-extra` を付けると、4,096 トークンの後の短文で
+BF16 の 5 枠または Q4 の 16 枠が復帰することも必須になります。
 
 モデルなしの GPU 異常系試験は [native_lifecycle.cpp](tests/native_lifecycle.cpp) 冒頭の手順で構築し、`"$BUILD/lifecycle"` を実行します。`BUILD` は `build/native.json` の `directory` に対応する `build/` 以下の絶対パスです。専用の実行ファイル内で CUDA の失敗を模擬し、部分確保の解放と再初期化を確認します。 `CUDART` は `build/native.json` の `cuda.library` が指すファイルの絶対パスにします。
 
