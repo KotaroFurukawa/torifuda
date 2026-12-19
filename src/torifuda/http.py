@@ -1,14 +1,15 @@
 """Local SystemOne adapter. Only the owner thread touches the classifier."""
 
 import json
-import queue
 import signal
 import socket
 import sys
 import threading
+from collections import OrderedDict
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
+from time import monotonic
 
 from .protocol import LINE_LIMIT, MODEL, Invalid, parse, validate
 
@@ -102,6 +103,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 BUSY = (503, {"error": "unavailable"})
+TIMED_OUT = (504, {"error": "decision_timeout"})
 
 
 class Server(ThreadingMixIn, HTTPServer):
@@ -109,10 +111,10 @@ class Server(ThreadingMixIn, HTTPServer):
 
     def __init__(self, port):
         self.slots = threading.BoundedSemaphore(CONNECTIONS)
-        self.pending = queue.Queue(WAITING)
-        self.stopping = threading.Event()
+        self.pending = OrderedDict()
+        self.work = threading.Condition()
+        self.stopping = False
         self.failed = False
-        self.admission = threading.Lock()
         super().__init__((HOST, port), Handler)
         self.hosts = {f"{name}:{self.server_port}" for name in (HOST, "localhost")}
         if self.server_port == 80:
@@ -122,10 +124,10 @@ class Server(ThreadingMixIn, HTTPServer):
         # A closed peer is routine. Never print request data or tracebacks.
         if not isinstance(sys.exception(), OSError):
             self.failed = True
-            self.stopping.set()
+            self.reject_pending()
 
     def process_request(self, request, client_address):
-        if not self.slots.acquire(blocking=False):
+        if self.stopping or not self.slots.acquire(blocking=False):
             try:
                 request.settimeout(0.1)
                 request.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -146,46 +148,76 @@ class Server(ThreadingMixIn, HTTPServer):
 
     def submit(self, data):
         reply = Future()
-        with self.admission:
-            if self.stopping.is_set():
+        with self.work:
+            now = monotonic()
+            # A timed-out handler may still be waiting to reacquire this lock.
+            for waiting in list(self.pending):
+                if now >= self.pending[waiting][1]:
+                    del self.pending[waiting]
+                    waiting.set_result(TIMED_OUT)
+            if self.stopping or len(self.pending) >= WAITING:
                 return BUSY
-            try:
-                self.pending.put_nowait((data, reply))
-            except queue.Full:
-                return BUSY
+            deadline = now + WAIT_SECONDS
+            self.pending[reply] = data, deadline
+            self.work.notify()
         try:
-            return reply.result(timeout=WAIT_SECONDS)
+            return reply.result(timeout=max(0, deadline - monotonic()))
         except TimeoutError:
-            reply.cancel()  # A running CUDA operation must drain on its owner.
-            return 504, {"error": "decision_timeout"}
+            with self.work:
+                self.pending.pop(reply, None)  # Never cancel a running decision.
+            return TIMED_OUT
+
+    def take(self):
+        with self.work:
+            if not self.pending and not self.stopping:
+                self.work.wait(timeout=0.1)
+            if not self.pending or self.stopping:
+                return None
+            reply, (data, deadline) = self.pending.popitem(last=False)
+            # This final check under the queue lock commits the owner to run.
+            now = monotonic()
+            if self.stopping:
+                reply.set_result(BUSY)
+            elif now >= deadline:
+                reply.set_result(TIMED_OUT)
+            else:
+                return data, reply, deadline
+
+    def reject_pending(self):
+        with self.work:
+            self.stopping = True
+            while self.pending:
+                reply, _ = self.pending.popitem()
+                reply.set_result(BUSY)
+            self.work.notify()
+
+    def service_actions(self):
+        # The listener can reject waiters even while the owner drains CUDA.
+        if self.stopping:
+            self.reject_pending()
 
     def dispatch(self, model):
         try:
-            while not self.stopping.is_set():
-                try:
-                    data, reply = self.pending.get(timeout=0.1)
-                except queue.Empty:
+            while not self.stopping:
+                job = self.take()
+                if job is None:
                     continue
-                if not reply.set_running_or_notify_cancel():
-                    continue
+                data, reply, deadline = job
                 try:
-                    response = systemone(model, data)
+                    response = 200, systemone(model, data)
                 except Invalid as exc:
-                    reply.set_result((400, {"error": str(exc)}))
+                    response = 400, {"error": str(exc)}
                 except BaseException:
-                    reply.set_result((500, {"error": "decision_failed"}))
+                    self.stopping = True
+                    failure = 500, {"error": "decision_failed"}
+                    reply.set_result(TIMED_OUT if monotonic() >= deadline else failure)
                     raise
-                else:
-                    reply.set_result((200, response))
                 finally:
-                    del data, reply
+                    del data, job
+                reply.set_result(TIMED_OUT if monotonic() >= deadline else response)
+                del reply, response
         finally:
-            with self.admission:
-                self.stopping.set()
-                while not self.pending.empty():
-                    _, reply = self.pending.get_nowait()
-                    if reply.set_running_or_notify_cancel():
-                        reply.set_result(BUSY)
+            self.reject_pending()
 
     def run(self, model, ready):
         def listen():
@@ -193,7 +225,7 @@ class Server(ThreadingMixIn, HTTPServer):
                 self.serve_forever(0.1)
             except Exception:  # noqa: BLE001 - never forward request data
                 self.failed = True
-                self.stopping.set()
+                self.reject_pending()
 
         listener = threading.Thread(target=listen)
         listener.start()
@@ -211,7 +243,8 @@ def serve(factory, port):
     with Server(port) as server:
 
         def stop(*_):
-            server.stopping.set()
+            # Signal delivery can interrupt the owner inside any lock.
+            server.stopping = True
 
         def ready(bound):
             print(
@@ -223,7 +256,7 @@ def serve(factory, port):
         old = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
             with factory() as model:
-                if not server.stopping.is_set():
+                if not server.stopping:
                     server.run(model, ready)
         finally:
             for sig, handler in old.items():

@@ -4,7 +4,8 @@ import io
 import json
 import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+import weakref
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import redirect_stderr
 from unittest.mock import Mock, patch
 
@@ -80,17 +81,94 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(self.send()[0], 413)
             submit.assert_called_once_with(sample())
 
-    def test_wait_limits(self):
+    def test_expired_slots_are_reusable(self):
+        self.assertEqual((http.WAIT_SECONDS, http.WAITING, http.CONNECTIONS), (120, 4, 8))
         with patch.object(http, "WAIT_SECONDS", 0):
-            for _ in range(http.WAITING):
+            for _ in range(http.WAITING + 1):
                 self.assertEqual(self.send()[0], 504)
-            self.assertEqual(self.send()[0], 503)
-        self.server.stopping.set()
+                self.assertFalse(self.server.pending)
+            body = Mock()
+            ref = weakref.ref(body)
+            self.assertEqual(self.server.submit(body), http.TIMED_OUT)
+            del body
+            self.assertIsNone(ref())
+        self.server.stopping = True
         model = Mock()
         self.server.dispatch(model)
-        self.assertTrue(self.server.pending.empty())
         self.assertEqual(self.send()[0], 503)
         model.decide.assert_not_called()
+
+    def test_stop_during_wait_or_dequeue(self):
+        server = self.server
+        pop = server.pending.popitem
+
+        def wake(**kw):
+            server.pending[reply] = sample(), float("inf")
+            server.stopping = before_pop
+
+        def stop_after_pop(**kw):
+            job = pop(**kw)
+            server.stopping = True
+            return job
+
+        for before_pop in (True, False):
+            server.stopping = False
+            reply = Future()
+            model = Mock()
+            with (
+                patch.object(server.work, "wait", wake),
+                patch.object(server.pending, "popitem", stop_after_pop),
+            ):
+                server.dispatch(model)
+            self.assertEqual(reply.result(0), http.BUSY)
+            self.assertFalse(server.pending)
+            model.decide.assert_not_called()
+
+    def test_owner_checks_expiry_before_late_handler_removes_job(self):
+        server = self.server
+        clock = Mock(return_value=10)
+        test = self
+
+        class LateHandler(Future):
+            def result(self, timeout):
+                test.assertEqual(timeout, 120)
+                clock.return_value += timeout
+                with test.assertRaises(TimeoutError):
+                    super().result(0)
+                test.assertIsNone(server.take())
+                test.assertEqual(super().result(0), http.TIMED_OUT)
+                raise TimeoutError
+
+        with patch.object(http, "Future", LateHandler), patch.object(http, "monotonic", clock):
+            self.assertEqual(server.submit(sample()), http.TIMED_OUT)
+        self.assertFalse(server.pending)
+
+    def test_owner_starts_once_before_deadline_and_drains(self):
+        server = self.server
+        reply = Future()
+        server.pending[reply] = sample(), 130
+        clock = Mock(return_value=129)
+
+        def finish(request):
+            clock.return_value = 131
+            server.stopping = True
+            return decide(request)
+
+        model = Mock(decide=Mock(side_effect=finish))
+        with patch.object(http, "monotonic", clock):
+            server.dispatch(model)
+        model.decide.assert_called_once()
+        self.assertEqual(reply.result(0), http.TIMED_OUT)
+
+    def test_expired_full_queue_does_not_block_admission(self):
+        old = [Future() for _ in range(http.WAITING)]
+        for reply in old:
+            self.server.pending[reply] = sample(), 10
+        with patch.object(http, "monotonic", return_value=10), patch.object(http, "WAIT_SECONDS", 0):
+            self.assertEqual(self.server.submit(sample()), http.TIMED_OUT)
+        for reply in old:
+            self.assertEqual(reply.result(0), http.TIMED_OUT)
+        self.assertFalse(self.server.pending)
 
     def test_serial_and_fatal(self):
         owner = threading.get_ident()
@@ -107,7 +185,7 @@ class HTTPTests(unittest.TestCase):
                 for data, status in ((b"{}", 400), (sample(), 200), (sample(state="fail"), 500)):
                     self.assertEqual(self.send(data)[0], status)
             finally:
-                self.server.stopping.set()
+                self.server.stopping = True
 
         with ThreadPoolExecutor(max_workers=1) as client_thread:
             done = client_thread.submit(client)
