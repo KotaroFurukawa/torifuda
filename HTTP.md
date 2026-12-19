@@ -84,5 +84,6 @@ Stop with Ctrl+C or SIGTERM. During startup the server checks for a stop after i
 after classifier setup and between prefetch tensors. Verification, model loading or a tensor
 read already in progress can delay exit. A stop observed during startup suppresses `ready`.
 Shutdown rejects queued work with 503, drains the active decision and waits for handlers to
-close. A fatal decision failure gives 500 when possible and stops the process. Check the GPU
-before restarting.
+close. A fatal decision failure gives 500 when possible and stops the process. A native
+CUDA error can terminate the server before Python can clean up or send a response.
+Monitor the server process and treat a missing response as failure. Check the GPU before restarting.

@@ -28,8 +28,10 @@ extern "C" void TORIFUDA_CPU(clef_stage)(int n, const int32_t* ids, const char* 
         for (int i = 0; i < n * tiles; ++i) {
             const int row = i / tiles, off = (i % tiles) * unit;
             const int e = ids[row];
+            // Remove gate/up in integer space. Even an intermediate pointer
+            // past the end of the separate down matrix would be invalid.
             const char* p = off < (4 << 20) ? a + (e << 22) + off :
-                                 b + (e << 21) + off - (4 << 20);
+                                 b + ((e << 21) + (off - (4 << 20)));
             copy_row(dst + i * unit, p, unit);
         }
         _mm_sfence();
