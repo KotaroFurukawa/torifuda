@@ -224,6 +224,41 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(experts.extra_available(True))
         cuda.empty_cache.assert_not_called()
 
+    def test_only_extra_cache_oom_is_optional(self):
+        class MockOOM(RuntimeError):
+            pass
+
+        experts = importlib.import_module("torifuda.experts")
+        experts.torch.cuda.OutOfMemoryError = MockOOM
+        for q4, slots in ((False, 5), (True, 16)):
+            e = experts.Experts.__new__(experts.Experts)
+            e.share, e.cache, e.q4, e.recent = Mock(), Mock(shape=(40, 20, 123)), q4, None
+            with (
+                self.subTest(q4=q4),
+                patch.object(experts, "extra_available", return_value=False) as available,
+                patch.object(experts, "Recent", side_effect=MockOOM) as allocate,
+            ):
+                e.prepare(768)
+                allocate.assert_not_called()
+                self.assertIsNone(e.recent)
+                available.return_value = True
+                e.prepare(768)
+                allocate.assert_called_once_with(slots, width=123, dtype=e.cache.dtype)
+                self.assertIsNone(e.recent)
+                allocate.side_effect = RuntimeError
+                with self.assertRaises(RuntimeError):
+                    e.prepare(768)
+                allocate.side_effect = None
+                e.prepare(768)
+                self.assertIs(e.recent, allocate.return_value)
+                e.prepare(769)
+                self.assertIsNone(e.recent)
+            with (
+                patch.object(experts.torch, "empty", side_effect=MockOOM),
+                self.assertRaises(MockOOM),
+            ):
+                experts.Experts(Mock(q4=q4), Mock(), Mock(), Mock())
+
     def test_partial_pair_and_reuse_after_interruption(self):
         one, compute, copy = Resource(), Resource(), Resource()
         primary = KeyboardInterrupt("second stream")

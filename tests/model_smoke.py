@@ -7,16 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from torifuda.cuda import load_torch
-from torifuda.system import SetupError, check_cpu, check_environment
-
-check_environment()
-check_cpu()
-torch = load_torch()
-
-from torifuda import inputs  # noqa: E402
-from torifuda.protocol import Invalid, image_url, result  # noqa: E402
-from torifuda.runtime import classifier  # noqa: E402
+from torifuda import build, cuda
+from torifuda.protocol import Invalid, image_url, result
+from torifuda.system import ISA_CHOICES, SetupError, check_cpu, check_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,16 +17,27 @@ ROOT = Path(__file__).resolve().parents[1]
 class ModelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Let both parsers finish before importing Torch or touching CUDA.
+        check_environment()
+        check_cpu(ARGS.cpu_isa)
+        check_cpu(ARGS.cpu_isa, build._read_record()["cpu_paths"])
+        cls.torch = cuda.load_torch()
+        from torifuda.runtime import classifier
+
         cls.model = cls.enterClassContext(classifier(ARGS.source, format=ARGS.format, cpu_isa=ARGS.cpu_isa))
         cls.text = json.loads((ROOT / "example.json").read_bytes())
         del cls.text["id"]
         cls.color = json.loads((ROOT / "color.json").read_bytes())
 
     def test_single_owner(self):
+        from torifuda.runtime import classifier
+
         with self.assertRaises(SetupError), classifier(ARGS.source, format=ARGS.format, cpu_isa=ARGS.cpu_isa):
             self.fail("second model active")
 
     def test_reference_schema(self):
+        from torifuda import inputs
+
         model = self.model
         tokenizer = model.processor.tokenizer
         schema = model.schema
@@ -61,6 +65,8 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(got["answers"][q.question_id], schema.systemone_answer(question, raw))
 
     def test_joint_and_limits(self):
+        from torifuda import inputs
+
         q = {"type": "choice", "instructions": "T", "criteria": {"a": "A", "b": "B"}}
         state = {"場所": ["大阪", None], "台数": 3}
         model = self.model
@@ -116,15 +122,24 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(out["answers"][key], self.model.schema.systemone_answer(spec, raw[key]))
 
     def test_boundaries_and_history(self):
-        model = self.model
+        from torifuda import experts, inputs
 
-        def measure(request):
+        model = self.model
+        torch = self.torch
+        slots = 16 if ARGS.format == "q4" else 5
+
+        def measure(request, mode="normal"):
             response, raw = model.classify(request)
             torch.cuda.synchronize()
             e = model.experts
+            if mode != "normal" or response["usage"]["input_tokens"] > 768:
+                self.assertIsNone(e.recent)
+            elif e.recent is not None:
+                self.assertEqual(e.recent.slots, slots)
             print(
                 json.dumps(
                     {
+                        "cache": mode,
                         "cpu_isa": model.cpu_isa,
                         "tokens": response["usage"]["input_tokens"],
                         "image": response["usage"]["image_tokens"],
@@ -163,23 +178,38 @@ class ModelTests(unittest.TestCase):
         for n in (767, 768, 769, 4095, 4096, 768, 4096):
             pair = measure(sized(n))
             self.assertEqual(pair[0]["usage"]["input_tokens"], n)
-            if n > 768:
-                self.assertIsNone(model.experts.recent)
             if n in saved:
                 self.assertEqual(pair, saved[n])
             saved[n] = pair
         with self.assertRaisesRegex(Invalid, "too_many_tokens"):
             model.decide(sized(4097))
         self.assertEqual(measure(self.text), original)
-        self.assertEqual(model.experts.recent.slots, 16 if ARGS.format == "q4" else 5)
+        if ARGS.require_extra:
+            self.assertIsNotNone(model.experts.recent, "short-input cache did not return")
+            self.assertEqual(model.experts.recent.slots, slots)
         if ARGS.format == "q4":
             self.assertEqual(model.experts.share.count, 0)
 
+        # Release through the normal long-input path. Fail only the optional
+        # constructor, never the allocator used by the rest of the model.
+        self.assertEqual(measure(sized(769)), saved[769])
+        for mode in ("disabled", "oom"):
+            with (
+                patch.object(experts, "extra_available", return_value=mode == "oom") as available,
+                patch.object(experts, "Recent", side_effect=torch.cuda.OutOfMemoryError) as allocate,
+            ):
+                self.assertEqual(measure(self.text, mode), original)
+                self.assertEqual(measure(sized(769), mode), saved[769])
+                self.assertEqual(measure(self.text, mode), original)
+                self.assertEqual(available.call_count, 2)
+                self.assertEqual(allocate.call_count, 2 if mode == "oom" else 0)
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("source", type=Path)
     parser.add_argument("--format", choices=("bf16", "q4"), default="bf16")
-    parser.add_argument("--cpu-isa", choices=("auto", "avx2", "avx512"), default="auto")
+    parser.add_argument("--cpu-isa", choices=ISA_CHOICES, default="auto")
+    parser.add_argument("--require-extra", action="store_true", help="require cache recovery after 4096")
     ARGS, extra = parser.parse_known_args()
     unittest.main(argv=[sys.argv[0], *extra])

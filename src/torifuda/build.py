@@ -237,17 +237,21 @@ def configure_flags(info):
     ]
 
 
+def _read_record():
+    record = BUILD / "native.json"
+    meta = record.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_size > 1 << 20:
+        raise ValueError("Invalid build record")
+    info = json.loads(record.read_bytes(), object_pairs_hook=unique)
+    check_record(info)
+    return info
+
+
 def load(cpu_isa="auto"):
     check_environment()
     check_cpu(cpu_isa)
     try:
-        record = BUILD / "native.json"
-        meta = record.lstat()
-        if not stat.S_ISREG(meta.st_mode) or meta.st_size > 1 << 20:
-            raise ValueError("Invalid build record")
-        info = json.loads(record.read_bytes(), object_pairs_hook=unique)
-        check_record(info)
-        return libraries(info, cpu_isa)
+        return libraries(_read_record(), cpu_isa)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError) as exc:
         raise SetupError(REBUILD) from exc
 
