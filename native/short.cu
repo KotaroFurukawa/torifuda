@@ -5,7 +5,7 @@ using BF = __nv_bfloat16;
 constexpr int stride = 3 * 1024 * 1024 * sizeof(BF);
 
 // Short, lightly routed experts may run on either processor. One warp mirrors
-// the two AVX-512 vectors in cpu.cpp. Preserve the FMA order, horizontal
+// the 32 lanes in cpu.cpp. Preserve the FMA order, horizontal
 // sum tree, BF16 weight rounding and projection boundaries on both devices.
 namespace {
 template<bool down, int rows>

@@ -24,13 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 class ModelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.model = cls.enterClassContext(classifier(ARGS.source, format=ARGS.format))
+        cls.model = cls.enterClassContext(classifier(ARGS.source, format=ARGS.format, cpu_isa=ARGS.cpu_isa))
         cls.text = json.loads((ROOT / "example.json").read_bytes())
         del cls.text["id"]
         cls.color = json.loads((ROOT / "color.json").read_bytes())
 
     def test_single_owner(self):
-        with self.assertRaises(SetupError), classifier(ARGS.source, format=ARGS.format):
+        with self.assertRaises(SetupError), classifier(ARGS.source, format=ARGS.format, cpu_isa=ARGS.cpu_isa):
             self.fail("second model active")
 
     def test_reference_schema(self):
@@ -125,6 +125,7 @@ class ModelTests(unittest.TestCase):
             print(
                 json.dumps(
                     {
+                        "cpu_isa": model.cpu_isa,
                         "tokens": response["usage"]["input_tokens"],
                         "image": response["usage"]["image_tokens"],
                         "free": torch.cuda.mem_get_info()[0],
@@ -179,5 +180,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
     parser.add_argument("--format", choices=("bf16", "q4"), default="bf16")
+    parser.add_argument("--cpu-isa", choices=("auto", "avx2", "avx512"), default="auto")
     ARGS, extra = parser.parse_known_args()
     unittest.main(argv=[sys.argv[0], *extra])

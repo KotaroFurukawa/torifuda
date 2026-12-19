@@ -238,7 +238,7 @@ class NativeTests(CheckoutFixture, unittest.TestCase):
         self.target = self.root / "build"
         self.record = self.target / "native.json"
         self.enterContext(patch.multiple(build, ROOT=self.root, BUILD=self.target))
-        self.enterContext(patch.object(build, "check_cpu"))
+        self.enterContext(patch.object(build, "check_cpu", return_value="avx512"))
         self.selection = {
             "components": cuda.COMPONENTS,
             "compiler": "/bin/nvcc",
@@ -302,10 +302,45 @@ class NativeTests(CheckoutFixture, unittest.TestCase):
         self.assertEqual(gpu.clef_close.restype, ctypes.c_char_p)
         self.assertEqual(len(host.cpu_matched.argtypes), 11)
         self.assertIsNone(host.clef_stage.restype)
+        self.assertIs(host.clef_stage, host.clef_stage_avx512)
+        self.assertIs(host.cpu_matched, host.cpu_matched_avx512)
+        self.assertEqual(host.cpu_isa, "avx512")
+        self.assertEqual(self.info["cpu_paths"], ["avx2", "avx512"])
         self.source.rename(self.root / "outside")
         self.assertEqual(build.load(), (gpu, host))
         with patch.dict(os.environ, PATH=""):
             self.assertEqual(build.load(), (gpu, host))
+
+    def test_avx2_only_and_explicit_dispatch(self):
+        from torifuda import system
+
+        with (
+            patch.object(build, "check_cpu", system.check_cpu),
+            patch.object(system, "TARGETS", {"avx2": set(), "avx512": set()}),
+        ):
+            # Only replace platform feature detection. Exercise the real build record.
+            with (
+                patch.object(system.platform, "machine", return_value="x86_64"),
+                patch.object(system.sys, "platform", "linux"),
+            ):
+                info = build.build(None, cpu_isa="avx2")
+                self.assertEqual(info["cpu_paths"], ["avx2"])
+                self.assertIn("-DTORIFUDA_AVX512=OFF", info["commands"][0])
+                _, host = build.load()
+                self.assertEqual(host.cpu_isa, "avx2")
+                self.assertIs(host.clef_stage, host.clef_stage_avx2)
+                self.assertIs(host.clef_stage4, host.clef_stage4_avx2)
+                self.assertIs(host.cpu_matched, host.cpu_matched_avx2)
+                self.loader.reset_mock()
+                with self.assertRaisesRegex(SetupError, "build"):
+                    build.load("avx512")
+                self.loader.assert_not_called()
+                self.publish()
+                _, host = build.load("avx2")
+                self.assertIs(host.cpu_matched, host.cpu_matched_avx2)
+                del host.clef_stage4_avx2
+                with self.assertRaisesRegex(SetupError, "torifuda build"):
+                    build.load("avx512")
 
     def test_cuda_identity_and_failed_checks(self):
         self.publish()
@@ -399,6 +434,7 @@ class NativeTests(CheckoutFixture, unittest.TestCase):
             self.reject()
         for key, value in (
             ("api", 0),
+            ("cpu_paths", ["avx512"]),
             ("directory", "../wrong"),
             ("native", {}),
             ("format", True),
@@ -624,7 +660,7 @@ class EnvironmentTests(unittest.TestCase):
             patch("ctypes.CDLL") as load,
         ):
             with self.assertRaisesRegex(SetupError, "avx512"):
-                build.load()
+                build.load("avx512")
             load.assert_not_called()
 
     def test_missing_unsupported_or_full_gpu(self):

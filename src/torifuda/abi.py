@@ -2,7 +2,7 @@
 
 import ctypes as ct
 
-API = 2
+API = 3
 I = ct.c_int
 P = ct.c_void_p
 
@@ -35,7 +35,10 @@ HOST = {
 }
 
 
-def bind(gpu, host, build_id):
+VECTORIZED = ("clef_stage", "clef_stage4", "cpu_matched")
+
+
+def bind(gpu, host, build_id, built, selected):
     """Check both identities and resolve the entire ABI before initialization."""
     for lib in (gpu, host):
         lib.torifuda_api.argtypes = ()
@@ -48,5 +51,15 @@ def bind(gpu, host, build_id):
         fn = getattr(gpu, "clef_" + name)
         fn.argtypes, fn.restype = args, ct.c_char_p
     for name, (result, args) in HOST.items():
-        fn = getattr(host, name)
-        fn.argtypes, fn.restype = args, result
+        if name in VECTORIZED:
+            # Resolve all required exports. A CDLL wrapper belongs to one classifier.
+            for isa in built:
+                fn = getattr(host, name + "_" + isa)
+                fn.argtypes, fn.restype = args, result
+                if isa == selected:
+                    setattr(host, name, fn)
+        else:
+            fn = getattr(host, name)
+            fn.argtypes, fn.restype = args, result
+    host.cpu_isa = selected
+    host.built_isa = tuple(built)

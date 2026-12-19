@@ -43,6 +43,24 @@ set_source_files_properties(${Q4_MIXER_FASTMATH} PROPERTIES COMPILE_OPTIONS "--u
 set_target_properties(torifuda PROPERTIES CUDA_RUNTIME_LIBRARY Shared SKIP_BUILD_RPATH TRUE)
 target_link_directories(torifuda BEFORE PRIVATE "${CMAKE_BINARY_DIR}/runtime")
 target_link_options(torifuda PRIVATE -Wl,--no-undefined -Wl,-Map,cuda.map)
-add_library(torifuda_host SHARED identity.cpp host.cpp cpu.cpp)
-target_compile_options(torifuda_host PRIVATE -march=skylake-avx512 -fopenmp)
+# Keep shared entry points, initializers and CUDA host objects at the baseline.
+target_compile_options(torifuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-march=x86-64>
+    $<$<COMPILE_LANGUAGE:CXX>:-mno-avx512f>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=x86-64,-mno-avx512f>)
+add_library(torifuda_host SHARED identity.cpp host.cpp)
+target_compile_options(torifuda_host PRIVATE -march=x86-64 -mno-avx512f -fopenmp -fno-lto)
+
+function(cpu_variant isa)
+    add_library(${isa} OBJECT stage.cpp cpu.cpp)
+    set_target_properties(${isa} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(${isa} PRIVATE -march=x86-64 -mavx2 -mfma -fopenmp -fno-lto -fno-fast-math ${ARGN})
+    target_sources(torifuda_host PRIVATE $<TARGET_OBJECTS:${isa}>)
+endfunction()
+cpu_variant(avx2 -mno-avx512f)
+option(TORIFUDA_AVX512 "Also build the AVX-512 backend" OFF)
+if(TORIFUDA_AVX512)
+    cpu_variant(avx512 -mavx512f -mavx512bw -mavx512cd -mavx512dq -mavx512vl)
+    target_compile_definitions(avx512 PRIVATE TORIFUDA_USE_AVX512)
+endif()
 target_link_libraries(torifuda_host PRIVATE gomp)

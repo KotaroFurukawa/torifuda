@@ -97,14 +97,14 @@ def _on_stream(stream):
 
 
 @contextmanager
-def classifier(source, *, trust=False, warm=False, format="bf16"):
+def classifier(source, *, trust=False, warm=False, format="bf16", cpu_isa="auto"):
     """Own the process-wide mixer state until the caller exits the context."""
     if not _OWNER.acquire(blocking=False):
         raise SetupError("Only one classifier may be active per process")
     try:
         _ensure_usable()
         check_environment()
-        check_cpu()
+        check_cpu(cpu_isa)
         _check_torch_settings()
         check_gpu(torch)
         root = authorize(source, trust, format=format)
@@ -113,7 +113,7 @@ def classifier(source, *, trust=False, warm=False, format="bf16"):
         try:
             model.stream, model.copy_stream = _streams()
             with _on_stream(model.stream):
-                model.load(root, format)
+                model.load(root, format, cpu_isa)
                 if warm:
                     model.files.warm()
             ready = model.active = True
@@ -140,9 +140,10 @@ class _Classifier:
         self.stream = self.copy_stream = self.k = self.executor = self.cpu_pool = None
         self.failed_frames = None
 
-    def load(self, root, format):
+    def load(self, root, format, cpu_isa):
         # Reject stale libraries before reading model code or moving weights.
-        libraries = kernels.load()
+        libraries = kernels.load(cpu_isa)
+        self.cpu_isa = libraries[1].cpu_isa
         self.schema = load_schema(root)
         self.files = ModelFiles(root, format)
         self.format = format

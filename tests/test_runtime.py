@@ -123,7 +123,7 @@ class LifecycleTests(unittest.TestCase):
         self.enterContext(
             patch.multiple(
                 runtime,
-                check_cpu=lambda: None,
+                check_cpu=lambda _: None,
                 check_gpu=lambda _: None,
                 authorize=lambda *_, **kw: self.root,
                 load_schema=lambda _: SimpleNamespace(JointSchemaHead=Head),

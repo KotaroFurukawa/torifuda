@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from .system import CleanupNote, SetupError, check_cpu, check_environment, doctor, libraries
+from .system import ISA_CHOICES, CleanupNote, SetupError, check_cpu, check_environment, doctor, libraries
 from .verify import verify
 
 
@@ -86,21 +86,29 @@ def run(args):
             row = next(requests(stream, sys.stdout, single=True, image=args.image))
         if row is None:
             return 2
-    check_cpu()
+    check_cpu(args.cpu_isa)
     from .cuda import load_torch
 
     load_torch()
     from .runtime import classifier
 
     def factory():
-        return classifier(args.source, trust=args.trust_model_code, warm=args.warm, format=args.format)
+        return classifier(
+            args.source, trust=args.trust_model_code, warm=args.warm, format=args.format, cpu_isa=args.cpu_isa
+        )
 
     if args.command == "serve":
         from .http import serve as http_serve
 
         return http_serve(factory, args.port) or 0
     with factory() as model:
-        print(json.dumps({"ready": True, "libraries": libraries()}), file=sys.stderr, flush=True)
+        print(
+            json.dumps(
+                {"ready": True, "libraries": libraries(), "cpu_isa": model.cpu_isa, "format": model.format}
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
         if args.file is None:
             return serve(model, sys.stdin.buffer, sys.stdout)
         return decisions(model, [row], sys.stdout)
@@ -121,6 +129,10 @@ def main(argv=None):
     server.add_argument("--port", type=int, default=8000, help="loopback port (0 for an assigned port)")
     pack = commands.add_parser("pack-q4", help="convert the pinned BF16 release locally", allow_abbrev=False)
     pack.add_argument("--output", type=Path, required=True, help="new directory outside the source")
+    for command in (inspect, build, decide, server):
+        command.add_argument(
+            "--cpu-isa", choices=ISA_CHOICES, default="auto", help="select the native CPU path"
+        )
     for command in (check, decide, server):
         command.add_argument("--format", choices=("bf16", "q4"), default="bf16")
     for command in (check, decide, server, pack):
@@ -143,11 +155,11 @@ def main(argv=None):
                 parser.error("--image requires --file")
             return run(args)
         if args.command == "doctor":
-            result = doctor(runtime_only=args.runtime_only)
+            result = doctor(runtime_only=args.runtime_only, cpu_isa=args.cpu_isa)
         elif args.command == "build":
             from .build import build as compile_native
 
-            result = compile_native(args.strata_source)
+            result = compile_native(args.strata_source, cpu_isa=args.cpu_isa)
         elif args.command == "pack-q4":
             from .packing import pack as convert
 

@@ -1,51 +1,10 @@
-// Only CPU work. The CLI provides contiguous buffers in the checked BF16 layout.
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
 
-namespace {
-// Non-temporal stores keep the pinned staging ring out of the 4108's small LLC.
-void copy_row(char* dest, const char* src, int bytes) {
-    for (int i = 0; i < bytes; i += 64)
-        _mm512_stream_si512(reinterpret_cast<__m512i*>(dest + i), _mm512_loadu_si512(src + i));
-}
-}
-
-// Stage both contiguous BF16 matrices, gate/up first and then down.
-extern "C" void clef_stage(int n, const int32_t* ids, const char* a, const char* b,
-                            char* dst, int threads) {
-    const int size = 6 * 1024 * 1024;
-    const int unit = 65536;
-    const int tiles = size / unit;
-    #pragma omp parallel num_threads(threads)
-    {
-        #pragma omp for schedule(static)
-        for (int i = 0; i < n * tiles; ++i) {
-            const int row = i / tiles, off = (i % tiles) * unit;
-            const int e = ids[row];
-            const char* p = off < (4 << 20) ? a + (e << 22) + off :
-                                 b + (e << 21) + off - (4 << 20);
-            copy_row(dst + i * unit, p, unit);
-        }
-        _mm_sfence();
-    }
-}
-
-// Q4 rows contain 1,572,864 packed bytes followed by 98,304 half scales.
-extern "C" void clef_stage4(int n, const int32_t* ids, const char* a, const char*,
-                            char* dst, int threads) {
-    constexpr int unit = 65536, tiles = 27;
-    #pragma omp parallel num_threads(threads)
-    {
-        #pragma omp for schedule(static)
-        for (int i = 0; i < n * tiles; ++i) {
-            const int offset = ids[i / tiles] * tiles + i % tiles;
-            copy_row(dst + i * unit, a + offset * unit, unit);
-        }
-        _mm_sfence();
-    }
-}
+#if defined(__AVX512F__)
+#error "AVX-512 enabled in common host code"
+#endif
 
 // The BF16 n-gram table contains 128 shards of 1,250,028 rows. Fetch just the
 // 16 rows of each token, reusing the page cache across requests.

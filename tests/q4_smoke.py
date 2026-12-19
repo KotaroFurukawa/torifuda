@@ -21,15 +21,18 @@ def reference(torch, packed):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path)
+    parser.add_argument("--cpu-isa", choices=("auto", "avx2", "avx512"), default="auto")
     args = parser.parse_args()
     check_environment()
-    check_cpu()
+    check_cpu(args.cpu_isa)
     torch = load_torch()
     check_gpu(torch)
     from torifuda.kernels import Kernels, ptr
     from torifuda.weights import mapped
 
-    k = Kernels()
+    from torifuda.build import load
+
+    k = Kernels(libraries=load(args.cpu_isa))
 
     def compare(packed, ids):
         ref = reference(torch, packed[ids])

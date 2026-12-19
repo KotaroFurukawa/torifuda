@@ -1,4 +1,4 @@
-"""Host checks that run before loading the AVX-512 or CUDA extensions."""
+"""Host checks that run before loading native CPU or CUDA code."""
 
 import ctypes
 import os
@@ -11,20 +11,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build"
-FLAGS = {
-    "avx",
-    "avx2",
-    "f16c",
-    "fma",
-    "bmi1",
-    "bmi2",
-    "popcnt",
-    "avx512f",
-    "avx512bw",
-    "avx512cd",
-    "avx512dq",
-    "avx512vl",
+# Include SSE and POPCNT enabled by the compiler along with AVX2.
+AVX2 = frozenset("pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma".split())
+TARGETS = {
+    "avx2": AVX2,
+    "avx512": AVX2.union("avx512f avx512bw avx512cd avx512dq avx512vl".split()),
 }
+ISA_CHOICES = ("auto", *TARGETS)
 MIN_FREE = 11 * 2**30
 
 
@@ -95,18 +88,27 @@ def check_environment():
         raise SetupError("Unsupported Strata setting: STRATA_ROPE_TABLE")
 
 
-def check_cpu():
+def check_cpu(request="auto", built=tuple(TARGETS)):
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise SetupError("Linux x86-64 required")
+    if request not in ISA_CHOICES:
+        raise SetupError("Expected CPU ISA auto, avx2 or avx512")
     # Linux reports AVX flags only with the corresponding OS state support.
     flags = [
         set(line.split(":", 1)[1].split())
         for line in Path("/proc/cpuinfo").read_text().splitlines()
         if line.startswith("flags") and ":" in line
     ]
-    missing = FLAGS - (set.intersection(*flags) if flags else set())
+    features = set.intersection(*flags) if flags else set()
+    selected = request
+    if request == "auto":
+        selected = "avx512" if "avx512" in built and TARGETS["avx512"] <= features else "avx2"
+    missing = TARGETS[selected] - features
     if missing:
         raise SetupError("Missing CPU/OS support for " + ", ".join(sorted(missing)))
+    if selected not in built:
+        raise SetupError(f"CPU path {selected} is absent. Run torifuda build --cpu-isa {selected}")
+    return selected
 
 
 def check_gpu(torch):
@@ -138,7 +140,7 @@ def libraries():
     )
 
 
-def doctor(*, runtime_only=False):
+def doctor(*, runtime_only=False, cpu_isa="auto"):
     from . import cuda
 
     report = {
@@ -146,15 +148,17 @@ def doctor(*, runtime_only=False):
         "python": platform.python_version(),
         "disk_free": shutil.disk_usage(ROOT).free,
         "model_bytes": 113870203964,
+        "cpu_isa_requested": cpu_isa,
+        "cpu_requirements": {k: sorted(v) for k, v in TARGETS.items()},
         "packages": {name: version(name) for name in ("torch", "numpy", "pillow", "tiktoken", "safetensors")},
     }
     errors = []
     try:
-        check_cpu()
+        selection = check_cpu(cpu_isa)
     except SetupError as exc:
         errors.append(str(exc))
     else:
-        report["cpu"] = "skylake-avx512"
+        report["cpu"] = selection
         try:
             check_environment()
             torch = cuda.load_torch()
@@ -163,7 +167,9 @@ def doctor(*, runtime_only=False):
             if runtime_only:
                 from .build import load
 
-                load()
+                _, host = load(cpu_isa)
+                report["cpu"] = host.cpu_isa
+                report["built"] = host.built_isa
             report["loaded"] = libraries()
         except (RuntimeError, OSError, ImportError) as exc:
             errors.append(str(exc) if isinstance(exc, SetupError) else "Cannot initialize CUDA / Torch")

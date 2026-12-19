@@ -214,7 +214,11 @@ def serve(factory, port):
             server.stopping.set()
 
         def ready(bound):
-            print(json.dumps({"ready": True, "port": bound}), file=sys.stderr, flush=True)
+            print(
+                json.dumps({"ready": True, "port": bound, "cpu_isa": model.cpu_isa, "format": model.format}),
+                file=sys.stderr,
+                flush=True,
+            )
 
         old = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:

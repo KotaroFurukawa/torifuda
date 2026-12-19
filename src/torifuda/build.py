@@ -161,11 +161,15 @@ def digest(data):
 def identity(info):
     # The directory distinguishes two builds even with identical inputs.
     return digest(
-        {key: info[key] for key in ("format", "api", "directory", "torifuda", "strata", "native", "cuda")}
+        {
+            key: info[key]
+            for key in ("format", "api", "directory", "torifuda", "strata", "native", "cuda", "cpu_paths")
+        }
     )
 
 
-def libraries(info):
+def libraries(info, cpu_isa):
+    selected = check_cpu(cpu_isa, info["cpu_paths"])
     directory = BUILD / info["directory"]
     if hashes(directory) != info["sha256"]:
         raise ValueError("Native library mismatch")
@@ -173,7 +177,7 @@ def libraries(info):
     torch = cuda.load_torch()
     gpu, host = (ctypes.CDLL(str(directory / name)) for name in LIBS)
     cuda.runtime(torch, gpu)
-    abi.bind(gpu, host, identity(info))
+    abi.bind(gpu, host, identity(info), info["cpu_paths"], selected)
     return gpu, host
 
 
@@ -191,7 +195,8 @@ def check_record(info):
         raise ValueError("Invalid build record")
     if (
         type(info["format"]) is not int
-        or info["format"] != 2
+        or info["format"] != 3
+        or info["cpu_paths"] not in (["avx2"], ["avx2", "avx512"])
         or info["cuda"]["components"] != cuda.COMPONENTS
         or not all(Path(info["cuda"][key]).is_absolute() for key in ("compiler", "include", "library"))
         or type(info["api"]) is not int
@@ -203,7 +208,7 @@ def check_record(info):
         or not isinstance(info["native"], dict)
         or "CMakeLists.txt" not in info["native"]
         or not all(re.fullmatch("[0-9a-f]{64}", value) for value in info["native"].values())
-        or info["commands"][0][-5:] != configure_flags(info)
+        or info["commands"][0][-len(configure_flags(info)) :] != configure_flags(info)
     ):
         raise ValueError("Invalid build metadata")
 
@@ -224,6 +229,7 @@ def check_record(info):
 def configure_flags(info):
     return [
         "-DCMAKE_BUILD_TYPE=Release",
+        "-DTORIFUDA_AVX512=" + ("ON" if "avx512" in info["cpu_paths"] else "OFF"),
         "-DCMAKE_CUDA_ARCHITECTURES=86-real",
         "-DCMAKE_CUDA_COMPILER=" + info["cuda"]["compiler"],
         "-DTORIFUDA_CUDART=" + info["cuda"]["library"],
@@ -231,9 +237,9 @@ def configure_flags(info):
     ]
 
 
-def load():
+def load(cpu_isa="auto"):
     check_environment()
-    check_cpu()
+    check_cpu(cpu_isa)
     try:
         record = BUILD / "native.json"
         meta = record.lstat()
@@ -241,15 +247,15 @@ def load():
             raise ValueError("Invalid build record")
         info = json.loads(record.read_bytes(), object_pairs_hook=unique)
         check_record(info)
-        return libraries(info)
+        return libraries(info, cpu_isa)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError) as exc:
         raise SetupError(REBUILD) from exc
 
 
-def build(source):
+def build(source, *, cpu_isa="auto"):
     check_environment()
     try:
-        return _build(source)
+        return _build(source, cpu_isa)
     except (OSError, ValueError, AttributeError, subprocess.CalledProcessError) as exc:
         raise SetupError("Native build failed. Check the sources and run torifuda build again") from exc
 
@@ -275,21 +281,22 @@ def toolchain(directory):
     return result
 
 
-def _build(source):
+def _build(source, cpu_isa):
     checkout = present(ROOT / ".git")
     if source is None and not checkout:
         expected(ROOT)  # distinguish a plain ZIP from a source archive
         raise SetupError("Use torifuda build --strata-source PATH with a source archive")
     source = (source if source is not None else ROOT / SUBMODULE).resolve()
     before = check_source(ROOT, source)
-    check_cpu()
+    selected = check_cpu(cpu_isa)
     if BUILD.is_symlink() or BUILD.resolve().is_relative_to(source):
         raise SetupError("Build directory overlaps Strata")
     native, stamps = native_snapshot()
     BUILD.mkdir(exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="native-", dir=BUILD))
     info = {
-        "format": 2,
+        "format": 3,
+        "cpu_paths": ["avx2", "avx512"] if selected == "avx512" else ["avx2"],
         "cuda": cuda.toolkit(),
         "api": abi.API,
         "strata": before,
@@ -325,7 +332,7 @@ def _build(source):
     info["sha256"] = hashes(directory)
     info["record_sha256"] = digest(info)
     check_record(info)
-    libraries(info)
+    libraries(info, cpu_isa)
     # Publish only after both libraries have passed the runtime checks.
     record = directory / "native.json"
     with record.open("x") as stream:
