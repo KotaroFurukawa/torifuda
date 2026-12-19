@@ -2,11 +2,12 @@
 
 import io
 import json
+import signal
 import threading
 import unittest
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from unittest.mock import Mock, patch
 
 from torifuda import http
@@ -32,10 +33,55 @@ def decide(request):
 
 class HTTPTests(unittest.TestCase):
     def setUp(self):
-        with patch.object(
-            http.HTTPServer, "__init__", lambda server, addr, _: setattr(server, "server_port", addr[1])
-        ):
-            self.server = http.Server(8000)
+        self.sock = self.enterContext(patch.object(http.socket, "socket")).return_value
+        self.sock.getsockname.return_value = (http.HOST, 8000)
+        self.enterContext(patch.object(http.socket, "getfqdn", return_value="localhost"))
+        self.server = self.enterContext(http.Server(8000))
+        self.server.server_bind()
+
+    def test_port_conflict_precedes_factory(self):
+        self.sock.bind.side_effect = OSError
+        factory = Mock()
+        with self.assertRaises(OSError):
+            http.serve(factory, 8000)
+        factory.assert_not_called()
+        self.sock.listen.assert_not_called()
+        self.sock.close.assert_called_once()
+
+    def test_stop_during_startup(self):
+        def warm(stopping):
+            self.assertFalse(stopping())
+            signal.raise_signal(signal.SIGTERM)
+            self.assertTrue(stopping())
+
+        @contextmanager
+        def load():
+            if stage == "load":
+                signal.raise_signal(signal.SIGINT)
+            yield model
+            closed.append(True)
+
+        def factory():
+            if stage == "import":
+                signal.raise_signal(signal.SIGTERM)
+            return load()
+
+        for stage in ("import", "load", "warm", "listen"):
+            closed = []
+            model = Mock()
+            if stage == "warm":
+                model.files.warm.side_effect = warm
+            if stage == "listen":
+                self.sock.listen.side_effect = lambda *_: signal.raise_signal(signal.SIGINT)
+            old = [signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)]
+            with redirect_stderr(io.StringIO()) as err:
+                http.serve(factory, 8000, warm=True)
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(old, [signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)])
+            self.assertEqual(closed, [] if stage == "import" else [True])
+            self.assertEqual(model.files.warm.call_count, int(stage in ("warm", "listen")))
+            self.assertEqual(self.sock.listen.call_count, int(stage == "listen"))
+            model.decide.assert_not_called()
 
     def send(
         self,

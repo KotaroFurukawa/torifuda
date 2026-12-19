@@ -106,10 +106,12 @@ class ModelFiles:
                 v = v.float()
             self.dense[key] = v
 
-    def warm(self):
+    def warm(self, stopping=None):
         # Touch a word per 4 KiB page through the actual private mappings.
         for pair in self.experts:
             for v in pair:
                 if v is None:
                     continue
+                if stopping is not None and stopping():
+                    return
                 v.view(torch.int16).view(-1)[::2048].sum().item()

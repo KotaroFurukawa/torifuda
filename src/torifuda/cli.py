@@ -87,20 +87,25 @@ def run(args):
         if row is None:
             return 2
     check_cpu(args.cpu_isa)
-    from .cuda import load_torch
-
-    load_torch()
-    from .runtime import classifier
 
     def factory():
+        from .cuda import load_torch
+
+        load_torch()
+        from .runtime import classifier
+
         return classifier(
-            args.source, trust=args.trust_model_code, warm=args.warm, format=args.format, cpu_isa=args.cpu_isa
+            args.source,
+            trust=args.trust_model_code,
+            warm=args.warm and args.command != "serve",
+            format=args.format,
+            cpu_isa=args.cpu_isa,
         )
 
     if args.command == "serve":
         from .http import serve as http_serve
 
-        return http_serve(factory, args.port) or 0
+        return http_serve(factory, args.port, warm=args.warm) or 0
     with factory() as model:
         print(
             json.dumps(

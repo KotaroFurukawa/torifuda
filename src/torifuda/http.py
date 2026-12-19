@@ -122,7 +122,12 @@ class Server(ThreadingMixIn, HTTPServer):
         self.work = threading.Condition()
         self.stopping = False
         self.failed = False
-        super().__init__((HOST, port), Handler)
+        super().__init__((HOST, port), Handler, bind_and_activate=False)
+
+    def server_bind(self):
+        super().server_bind()
+        # Keep another SO_REUSEADDR server from sharing this port while loading.
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
         self.hosts = {f"{name}:{self.server_port}" for name in (HOST, "localhost")}
         if self.server_port == 80:
             self.hosts.update((HOST, "localhost"))
@@ -234,37 +239,52 @@ class Server(ThreadingMixIn, HTTPServer):
                 self.failed = True
                 self.reject_pending()
 
+        self.server_activate()
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if self.stopping:
+            return
         listener = threading.Thread(target=listen)
         listener.start()
         try:
-            ready(self.server_port)
+            if not self.stopping:
+                ready(self.server_port)
             self.dispatch(model)
         finally:
+            self.reject_pending()
             self.shutdown()
             listener.join()
         if self.failed:
             raise RuntimeError("HTTP listener failed")
 
 
-def serve(factory, port):
-    with Server(port) as server:
+def serve(factory, port, *, warm=False):
+    server = Server(port)
 
-        def stop(*_):
-            # Signal delivery can interrupt the owner inside any lock.
-            server.stopping = True
+    def stop(*_):
+        # Signal delivery can interrupt the owner inside any lock.
+        server.stopping = True
 
-        def ready(bound):
-            print(
-                json.dumps({"ready": True, "port": bound, "cpu_isa": model.cpu_isa, "format": model.format}),
-                file=sys.stderr,
-                flush=True,
-            )
+    def ready(bound):
+        message = {"ready": True, "port": bound, "cpu_isa": model.cpu_isa, "format": model.format}
+        if not server.stopping:
+            print(json.dumps(message), file=sys.stderr, flush=True)
 
-        old = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
-        try:
-            with factory() as model:
+    old = {}
+    try:
+        with server:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                old[sig] = signal.signal(sig, stop)
+            server.server_bind()
+            if server.stopping:
+                return
+            session = factory()  # Load Torch before entering the classifier context.
+            if server.stopping:
+                return
+            with session as model:
+                if warm and not server.stopping:
+                    model.files.warm(lambda: server.stopping)
                 if not server.stopping:
                     server.run(model, ready)
-        finally:
-            for sig, handler in old.items():
-                signal.signal(sig, handler)
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)

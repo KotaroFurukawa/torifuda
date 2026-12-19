@@ -162,6 +162,15 @@ class LifecycleTests(unittest.TestCase):
     def session(self):
         return self.runtime.classifier(self.root, warm=True)
 
+    def test_warm_stop_between_tensors(self):
+        from torifuda.weights import ModelFiles
+
+        first, second = MagicMock(), MagicMock()
+        files = SimpleNamespace(experts=[(first, None), (second, None)])
+        ModelFiles.warm(files, Mock(side_effect=[False, True]))
+        first.view.assert_called_once()
+        second.view.assert_not_called()
+
     def check_released(self):
         self.assertFalse(self.runtime._OWNER.locked())
         self.assertEqual(self.live_at_clear, [0])
