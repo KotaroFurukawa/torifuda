@@ -60,6 +60,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle(self):
         # socket.settimeout is an idle timeout. Also bound the entire upload.
+        self.deadline = monotonic() + IO_SECONDS
+        self.expired = False
         timer = threading.Timer(IO_SECONDS, self.expire)
         self.upload = timer
         timer.start()
@@ -67,8 +69,10 @@ class Handler(BaseHTTPRequestHandler):
             super().handle()
         finally:
             timer.cancel()
+            timer.join()
 
     def expire(self):
+        self.expired = True
         try:
             self.connection.shutdown(socket.SHUT_RD)
         except OSError:
@@ -96,6 +100,9 @@ class Handler(BaseHTTPRequestHandler):
         except TimeoutError:
             return self.reply(408, {"error": "upload_timeout"})
         self.upload.cancel()
+        # SHUT_RD can look like EOF. A late timer can also leave a full body.
+        if self.expired or monotonic() >= self.deadline:
+            return self.reply(408, {"error": "upload_timeout"})
         if len(data) != size:
             return self.reply(400, {"error": "incomplete_body"})
         status, body = self.server.submit(data)

@@ -37,13 +37,21 @@ class HTTPTests(unittest.TestCase):
         ):
             self.server = http.Server(8000)
 
-    def send(self, body=b"{}", path="/v1/systemone", mime="application/json", extra="", method="POST"):
+    def send(
+        self,
+        body=b"{}",
+        path="/v1/systemone",
+        mime="application/json",
+        extra="",
+        method="POST",
+        stream=io.BytesIO,
+    ):
         headers = (
             f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nContent-Type: {mime}\r\n"
             f"Content-Length: {len(body)}\r\n{extra}\r\n"
         )
         sock = Mock()
-        sock.makefile.return_value = io.BytesIO(headers.encode() + body)
+        sock.makefile.return_value = stream(headers.encode() + body)
         out, err = io.BytesIO(), io.StringIO()
         sock.sendall.side_effect = out.write
         with redirect_stderr(err):
@@ -80,6 +88,25 @@ class HTTPTests(unittest.TestCase):
             with patch.object(http, "LINE_LIMIT", 1):
                 self.assertEqual(self.send()[0], 413)
             submit.assert_called_once_with(sample())
+
+    def test_body_timeout_and_early_eof(self):
+        self.assertEqual((http.IO_SECONDS, http.Handler.timeout), (10, 10))
+
+        class Idle(io.BytesIO):
+            def read(self, size):
+                raise TimeoutError
+
+        def short(data):
+            return io.BytesIO(data[:-1])
+
+        timeout = 408, {"error": "upload_timeout"}
+        with patch.object(self.server, "submit") as submit:
+            self.assertEqual(self.send(stream=Idle), timeout)
+            self.assertEqual(self.send(stream=short), (400, {"error": "incomplete_body"}))
+            for stream in (short, io.BytesIO):
+                with patch.object(http, "monotonic", side_effect=[1, 11]):
+                    self.assertEqual(self.send(stream=stream), timeout)
+            submit.assert_not_called()
 
     def test_expired_slots_are_reusable(self):
         self.assertEqual((http.WAIT_SECONDS, http.WAITING, http.CONNECTIONS), (120, 4, 8))
