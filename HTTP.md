@@ -60,7 +60,53 @@ Use nonblank string instructions or omit them to use the question ID.
 - `{"type":"score","criteria":["Low","Normal","High"]}` returns the expected zero-based index as `score`, the highest probability as `confidence`, a numbered `legend` and per-index probabilities. Provide 2–64 ordered strings.
 
 These use the unrounded distribution for computation. The final numbers are rounded to four decimals.
-Use the CLI for raw probabilities. We omit unverified features such as structured instructions and null option descriptions.
+Use the CLI for raw probabilities. Structured instructions and null option descriptions are unsupported.
+
+## Using existing clients
+
+Use a separate client environment with no proxy, real API keys or model overrides. Set the server root URL without `/v1/systemone`.
+
+With [systemone-client 0.1.0](https://pypi.org/project/systemone-client/0.1.0/), change only the base URL and omit the model.
+
+```python
+from systemone import Choice, Client
+
+with Client(base_url="http://127.0.0.1:8000") as client:
+    reply = client.system_one(
+        state="Please refund the duplicate charge.",
+        questions={"team": Choice(instructions="Which team?", criteria={"z": "Support", "a": "Billing"})},
+    )
+    print(reply.choices["team"].choice, reply.usage.input_tokens)
+```
+
+For an image with [typesafe-sdk 0.7.6](https://pypi.org/project/typesafe-sdk/0.7.6/), pass `images` in JSON instead of using `assets`. The dummy key satisfies the SDK's constructor. This example sets a client timeout longer than the server's response deadline and disables compression and retries.
+
+```python
+import base64
+from pathlib import Path
+from typesafe_sdk import Choice, RetryPolicy, TypeSafeClient
+
+url = "data:image/png;base64," + base64.b64encode(Path("examples/red.png").read_bytes()).decode()
+with TypeSafeClient(
+    base_url="http://127.0.0.1:8000", api_key="unused-local-test",
+    compression=False, retry=RetryPolicy(max_retries=0), timeout=135.0,
+) as client:
+    reply = client.system_one(
+        state="",
+        questions={"color": Choice(instructions="画像の主な色を選んでください。", criteria={"red": "赤", "blue": "青"})},
+        extra_body={"images": [url]},
+    )
+    print(reply.choices["color"].choice, reply.choices["color"].confidence)
+```
+
+| Scenario | Observed behavior |
+|---|---|
+| Text and joint questions | Both synchronous Python clients accepted strings, objects and arrays, and a mix of choice, noul and score. TypeSafe's default model `jev-latest` works. |
+| Images and compression | TypeSafe sends `assets` as multipart, which gets 415. When zstd is available the default transport can trigger 400 on long or image requests. Set `compression=False`. |
+| Validation | TypeSafe sent an 11-level score. Both systemone-client and [jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) rejected it before sending. The server returns 400 for structured instructions or null choice descriptions. |
+| Timeouts and retries | The defaults are 30 seconds for systemone-client and 10 seconds for TypeSafe and jev-systemone. The latter two retry up to twice by default. A timeout can cause the same decision to run twice. In JavaScript, set `retry: { maxRetries: 0 }` to disable retries. |
+
+Both Python clients connected directly to BF16 and Q4. The JavaScript test used the same loopback URL as `baseURL` with a mock classifier and a replay of measured text responses. Async variants and hosted services were outside the test.
 
 ## Lifecycle
 

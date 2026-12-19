@@ -59,7 +59,53 @@ CLI、Python、HTTP で共通です。`questions` に混在させられます。
 - `{"type":"score","criteria":["低","中","高"]}` では 0 始まりの段階の期待値を `score`、最大確率を `confidence`、番号と説明の対応を `legend`、各段階の確率を `probabilities` に返します。順に並べた文字列を 2〜64 個指定します。
 
 計算には丸め前の値を使い、最後に小数 4 桁に丸めます。丸め前の確率は CLI で確認できます。
-構造化された指示文や null の候補説明など、未確認の形式は対象外です。
+構造化された指示文や null の候補説明は対象外です。
+
+## 既存のクライアントで使う
+
+クライアントはサーバーとは別の環境で実行します。プロキシを通さず、実際の API キーやモデル名の環境変数を引き継がないでください。接続先には `/v1/systemone` を付けません。
+
+[systemone-client 0.1.0](https://pypi.org/project/systemone-client/0.1.0/) では接続先だけを変えて、モデルを省略できます。
+
+```python
+from systemone import Choice, Client
+
+with Client(base_url="http://127.0.0.1:8000") as client:
+    reply = client.system_one(
+        state="Please refund the duplicate charge.",
+        questions={"team": Choice(instructions="Which team?", criteria={"z": "Support", "a": "Billing"})},
+    )
+    print(reply.choices["team"].choice, reply.usage.input_tokens)
+```
+
+[typesafe-sdk 0.7.6](https://pypi.org/project/typesafe-sdk/0.7.6/) で画像を送る場合は、`assets` の代わりに JSON の `images` を指定します。ダミーのキーは SDK の初期化にだけ必要です。ここでは待ち時間をサーバーの応答期限より長くし、再送と圧縮を無効にしています。
+
+```python
+import base64
+from pathlib import Path
+from typesafe_sdk import Choice, RetryPolicy, TypeSafeClient
+
+url = "data:image/png;base64," + base64.b64encode(Path("examples/red.png").read_bytes()).decode()
+with TypeSafeClient(
+    base_url="http://127.0.0.1:8000", api_key="unused-local-test",
+    compression=False, retry=RetryPolicy(max_retries=0), timeout=135.0,
+) as client:
+    reply = client.system_one(
+        state="",
+        questions={"color": Choice(instructions="画像の主な色を選んでください。", criteria={"red": "赤", "blue": "青"})},
+        extra_body={"images": [url]},
+    )
+    print(reply.choices["color"].choice, reply.choices["color"].confidence)
+```
+
+| 試した条件 | 結果と注意点 |
+|---|---|
+| 文章と複数問 | 上記 2 つの同期クライアントで、文字列・オブジェクト・配列、choice・noul・score の混在を確認しました。TypeSafe の既定モデル `jev-latest` も使えます。 |
+| 画像・圧縮 | TypeSafe の `assets` は multipart になり 415 です。zstd が使える環境では長い本文や画像の既定送信が 400 になるため、`compression=False` を指定します。 |
+| 入力検査 | 11 段階の score は TypeSafe で送信でき、systemone-client と [jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) では送信前に拒否されました。構造化した指示や null の候補説明はサーバーが 400 を返します。 |
+| 待ち・再送 | 既定の待ち時間は systemone-client が 30 秒、TypeSafe と jev-systemone が 10 秒です。後者 2 つは既定で最大 2 回再送し、時間切れ後に同じ判定を 2 回実行することがあります。JavaScript では `retry: { maxRetries: 0 }` で抑止できます。 |
+
+Python の 2 実装は BF16・Q4 に直接接続しました。JavaScript 版は `baseURL` に同じループバック URL を指定し、模擬判定と実測結果の再生で文章の送受信を確認しました。非同期版や外部サービスは試していません。
 
 ## 運転と停止
 

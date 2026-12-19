@@ -11,7 +11,7 @@ from contextlib import contextmanager, redirect_stderr
 from unittest.mock import Mock, patch
 
 from torifuda import http
-from torifuda.protocol import MODEL, Invalid
+from torifuda.protocol import MODEL, Invalid, result
 
 
 def sample(**kw):
@@ -121,12 +121,51 @@ class HTTPTests(unittest.TestCase):
             with self.assertRaises(Invalid):
                 http.systemone(model, data)
 
+    def test_mixed_client_payload(self):
+        # The same joint request was sent by three unmodified SDKs. Preserve
+        # the caller's ID order even when choice encoding sorts the options.
+        questions = {
+            "z-team": {
+                "type": "choice",
+                "instructions": "Which team?",
+                "criteria": {"z": "Support", "a": "Billing"},
+            },
+            "確認": {"type": "noul", "instructions": "A refund is requested."},
+            "01-level": {
+                "type": "score",
+                "instructions": "How urgent?",
+                "criteria": ["Routine", "Urgent", "Emergency"],
+            },
+        }
+        data = {"state": {"item": "book", "message": "Refund requested today."}, "questions": questions}
+        raw = {
+            "z-team": {"a": 0.50001, "z": 0.49999},
+            "確認": {"true": 0.125, "false": 0.875},
+            "01-level": {"0": 0.5, "1": 0.3, "2": 0.2},
+        }
+        model = Mock(decide=lambda req: result(req, raw, 193, 0))
+        for supplied in ({}, {"model": "jev-latest"}):
+            reply = http.systemone(model, json.dumps(data | supplied).encode())
+            self.assertEqual(reply["model"], supplied.get("model", MODEL))
+            answers = reply["answers"]
+            self.assertEqual(list(answers), list(questions))
+            self.assertEqual(list(answers["z-team"]["probabilities"].items()), [("z", 0.5), ("a", 0.5)])
+            self.assertEqual(answers["z-team"]["choice"], "a")
+            self.assertEqual(answers["確認"], {"type": "noul", "noul": 0.125})
+            self.assertEqual(answers["01-level"]["score"], 0.7)
+            self.assertEqual(answers["01-level"]["legend"]["2"], "Emergency")
+            self.assertEqual(reply["usage"], {"input_tokens": 193, "output_tokens": 0})
+
     def test_http(self):
         with patch.object(self.server, "submit", return_value=(200, {"ok": True})) as submit:
             self.assertEqual(self.send(sample()), (200, {"ok": True}))
             self.assertEqual(self.send(path="/private")[0], 404)
             self.assertEqual(self.send(method="GET")[0], 405)
             self.assertEqual(self.send(mime="text/plain")[0], 415)
+            self.assertEqual(self.send(mime="multipart/form-data"), (415, {"error": "expected_json"}))
+            self.assertEqual(
+                self.send(extra="Content-Encoding: zstd\r\n"), (400, {"error": "unsupported_encoding"})
+            )
             self.assertEqual(self.send(extra="Origin: http://private\r\n")[0], 403)
             self.assertEqual(self.send(extra="Host: private\r\n")[0], 403)
             self.assertEqual(self.send(extra="Content-Length: 2\r\n")[0], 411)
