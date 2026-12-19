@@ -169,6 +169,7 @@ def quantize(x):
 
 def matrix(source, index, name, shape):
     import torch
+
     from .weights import header, mapped
 
     file = index[name]

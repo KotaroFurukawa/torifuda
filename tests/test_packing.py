@@ -9,7 +9,8 @@ from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from torifuda import cli, packing as q, verify
+from torifuda import cli, verify
+from torifuda import packing as q
 from torifuda.system import SetupError
 
 

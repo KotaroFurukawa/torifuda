@@ -7,7 +7,7 @@ import struct
 
 import torch
 
-from .packing import COMMON, TABLES, STRIDE, ELEMENTS, layer_name
+from .packing import COMMON, ELEMENTS, STRIDE, TABLES, layer_name
 from .verify import FILES
 
 BASE = "model.language_model.layers."

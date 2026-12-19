@@ -34,3 +34,7 @@ torch = { index = "pytorch-cu126" }
 
 [tool.ruff]
 line-length = 110
+
+[tool.ruff.lint]
+# Keep the delayed imports in the GPU smoke test explicit.
+extend-select = ["E402"]

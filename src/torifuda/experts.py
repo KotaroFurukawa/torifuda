@@ -66,15 +66,12 @@ class Experts:
         self.share.reset()
         if tokens > 768:
             self.recent = None
-        elif self.recent is None:
-            if extra_available(self.q4):
-                try:
-                    self.recent = Recent(
-                        16 if self.q4 else 5, width=self.cache.shape[-1], dtype=self.cache.dtype
-                    )
-                except torch.cuda.OutOfMemoryError:
-                    # Optional only. Base slots, arithmetic and order stay fixed.
-                    self.recent = None
+        elif self.recent is None and extra_available(self.q4):
+            try:
+                self.recent = Recent(16 if self.q4 else 5, width=self.cache.shape[-1], dtype=self.cache.dtype)
+            except torch.cuda.OutOfMemoryError:
+                # Optional only. Base slots, arithmetic and order stay fixed.
+                self.recent = None
 
     def transfer(self, layer, ids, host, dest, threads):
         a, b = self.files.experts[layer]

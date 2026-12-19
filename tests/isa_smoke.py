@@ -5,7 +5,7 @@ import json
 
 from torifuda.build import load
 from torifuda.cuda import load_torch
-from torifuda.system import ISA_CHOICES, check_cpu, check_gpu, check_environment
+from torifuda.system import ISA_CHOICES, check_cpu, check_environment, check_gpu
 
 
 def main():
@@ -16,9 +16,10 @@ def main():
     check_cpu(args.cpu_isa)
     torch = load_torch()
     check_gpu(torch)
+    from torch.nn.functional import silu
+
     from torifuda.cpu import activation_table
     from torifuda.kernels import Kernels, ptr
-    from torch.nn.functional import silu
 
     k = Kernels(libraries=load(args.cpu_isa))
     dt = torch.bfloat16

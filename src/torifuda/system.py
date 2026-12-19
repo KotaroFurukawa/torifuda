@@ -12,10 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build"
 # Include SSE and POPCNT enabled by the compiler along with AVX2.
-AVX2 = frozenset("pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma".split())
+AVX2 = frozenset(["pni", "ssse3", "sse4_1", "sse4_2", "popcnt", "xsave", "avx", "avx2", "fma"])
 TARGETS = {
     "avx2": AVX2,
-    "avx512": AVX2.union("avx512f avx512bw avx512cd avx512dq avx512vl".split()),
+    "avx512": AVX2.union(["avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"]),
 }
 ISA_CHOICES = ("auto", *TARGETS)
 MIN_FREE = 11 * 2**30

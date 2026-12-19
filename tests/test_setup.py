@@ -314,33 +314,31 @@ class NativeTests(CheckoutFixture, unittest.TestCase):
     def test_avx2_only_and_explicit_dispatch(self):
         from torifuda import system
 
+        # Only replace platform feature detection. Exercise the real build record.
         with (
             patch.object(build, "check_cpu", system.check_cpu),
             patch.object(system, "TARGETS", {"avx2": set(), "avx512": set()}),
+            patch.object(system.platform, "machine", return_value="x86_64"),
+            patch.object(system.sys, "platform", "linux"),
         ):
-            # Only replace platform feature detection. Exercise the real build record.
-            with (
-                patch.object(system.platform, "machine", return_value="x86_64"),
-                patch.object(system.sys, "platform", "linux"),
-            ):
-                info = build.build(None, cpu_isa="avx2")
-                self.assertEqual(info["cpu_paths"], ["avx2"])
-                self.assertIn("-DTORIFUDA_AVX512=OFF", info["commands"][0])
-                _, host = build.load()
-                self.assertEqual(host.cpu_isa, "avx2")
-                self.assertIs(host.clef_stage, host.clef_stage_avx2)
-                self.assertIs(host.clef_stage4, host.clef_stage4_avx2)
-                self.assertIs(host.cpu_matched, host.cpu_matched_avx2)
-                self.loader.reset_mock()
-                with self.assertRaisesRegex(SetupError, "build"):
-                    build.load("avx512")
-                self.loader.assert_not_called()
-                self.publish()
-                _, host = build.load("avx2")
-                self.assertIs(host.cpu_matched, host.cpu_matched_avx2)
-                del host.clef_stage4_avx2
-                with self.assertRaisesRegex(SetupError, "torifuda build"):
-                    build.load("avx512")
+            info = build.build(None, cpu_isa="avx2")
+            self.assertEqual(info["cpu_paths"], ["avx2"])
+            self.assertIn("-DTORIFUDA_AVX512=OFF", info["commands"][0])
+            _, host = build.load()
+            self.assertEqual(host.cpu_isa, "avx2")
+            self.assertIs(host.clef_stage, host.clef_stage_avx2)
+            self.assertIs(host.clef_stage4, host.clef_stage4_avx2)
+            self.assertIs(host.cpu_matched, host.cpu_matched_avx2)
+            self.loader.reset_mock()
+            with self.assertRaisesRegex(SetupError, "build"):
+                build.load("avx512")
+            self.loader.assert_not_called()
+            self.publish()
+            _, host = build.load("avx2")
+            self.assertIs(host.cpu_matched, host.cpu_matched_avx2)
+            del host.clef_stage4_avx2
+            with self.assertRaisesRegex(SetupError, "torifuda build"):
+                build.load("avx512")
 
     def test_cuda_identity_and_failed_checks(self):
         self.publish()

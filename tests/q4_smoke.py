@@ -27,10 +27,9 @@ def main():
     check_cpu(args.cpu_isa)
     torch = load_torch()
     check_gpu(torch)
+    from torifuda.build import load
     from torifuda.kernels import Kernels, ptr
     from torifuda.weights import mapped
-
-    from torifuda.build import load
 
     k = Kernels(libraries=load(args.cpu_isa))
 
