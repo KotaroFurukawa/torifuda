@@ -98,7 +98,8 @@ class LifecycleTests(unittest.TestCase):
                 test.step(self.label)
 
         class Experts:
-            def __init__(self, files, kernels, pool, copy_stream):
+            def __init__(self, files, kernels, pool, copy_stream, expert_cache):
+                self.requested = expert_cache
                 self.copy = copy_stream
                 self.cache = track(Resource())
                 self.files = files
@@ -124,7 +125,12 @@ class LifecycleTests(unittest.TestCase):
             patch.multiple(
                 runtime,
                 check_cpu=lambda _: None,
-                check_gpu=lambda _: {"name": "test", "capability": "8.9", "build_target": "86-real"},
+                check_gpu=lambda _: {
+                    "name": "test",
+                    "capability": "8.9",
+                    "build_target": "86-real",
+                    "free": 20 << 30,
+                },
                 authorize=lambda *_, **kw: self.root,
                 load_schema=lambda _: SimpleNamespace(JointSchemaHead=Head),
                 load_file=read_head,
@@ -204,6 +210,105 @@ class LifecycleTests(unittest.TestCase):
             self.assertTrue(model.decide({})["ok"])
         self.check_released()
 
+    def test_cache_configuration(self):
+        for value in ("large-base", "large-recent", "other", None, []):
+            with (
+                self.assertRaises(self.runtime.SetupError),
+                self.runtime.classifier(self.root, expert_cache=value),
+            ):
+                self.fail("invalid cache")
+        self.assertNotIn("files", self.events)
+        for value in ("standard", "large-base", "large-recent"):
+            with self.runtime.classifier(self.root, format="q4", expert_cache=value) as model:
+                self.assertEqual(model.experts.requested, value)
+                self.assertEqual(model.gpu["build_target"], "86-real")
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                _ = model.cache_status
+
+    def test_large_base_checks_real_free_at_all_three_boundaries(self):
+        e = importlib.import_module("torifuda.experts")
+        cuda = e.torch.cuda
+        startup = (11264 + 4050) << 20
+        required = (8640 + 4096) << 20
+        with self.assertRaisesRegex(e.SetupError, "large-base"):
+            e.check_startup_cache("large-base", startup - 1)
+        e.check_startup_cache("large-base", startup)
+        e.check_startup_cache("large-recent", 11 << 30)
+        cuda.memory_reserved.return_value = 9 << 30
+        cuda.memory_allocated.return_value = 1 << 30
+        cuda.empty_cache = Mock()
+        cuda.mem_get_info.side_effect = [(required - 1, 0), (required - 1, 0)]
+        with patch.object(e.torch, "empty") as allocate, self.assertRaisesRegex(e.SetupError, "large-base"):
+            e.Experts(Mock(q4=True), Mock(), Mock(), Mock(), "large-base")
+        allocate.assert_not_called()
+        cuda.empty_cache.assert_called_once()
+        for reserve in ((4096 << 20) - 1, 4096 << 20):
+            cuda.mem_get_info.side_effect = [(required, 0), (reserve, 0)]
+            with patch.object(e.torch, "empty") as allocate:
+                if reserve < 4096 << 20:
+                    with self.assertRaisesRegex(e.SetupError, "large-base"):
+                        e.Experts(Mock(q4=True), Mock(), Mock(), Mock(), "large-base")
+                else:
+                    instance = e.Experts(Mock(q4=True), Mock(), Mock(), Mock(), "large-base")
+                    self.assertEqual((instance.slots, instance.short_slots), (128, 16))
+                self.assertEqual(allocate.call_args_list[0].args[0], (40, 128, 1769472))
+
+    def test_large_recent_reclaim_failure_and_retry(self):
+        e = importlib.import_module("torifuda.experts")
+        cuda = e.torch.cuda
+        cuda.empty_cache = Mock()
+        cuda.OutOfMemoryError = type("MockOOM", (RuntimeError,), {})
+        cuda.memory_reserved.return_value = 9 << 30
+        cuda.memory_allocated.return_value = 1 << 30
+        threshold = (5130 + 1024) << 20
+        instance = e.Experts(Mock(q4=True), Mock(), Mock(), Mock(), "large-recent")
+        instance.report = Mock()
+        with patch.object(e, "Recent", side_effect=lambda n, **kw: SimpleNamespace(slots=n)) as allocate:
+            cuda.mem_get_info.side_effect = [(threshold - 1, 0), (threshold - 1, 0), (2100 << 20, 0)]
+            instance.prepare(768)
+            self.assertEqual(
+                instance.status(),
+                {
+                    "requested": "large-recent",
+                    "base": 68,
+                    "short_limit": 76,
+                    "recent": 16,
+                    "reason": "large_space",
+                    "optional_ooms": 0,
+                },
+            )
+            instance.prepare(1)
+            instance.report.assert_called_once()
+            self.assertEqual(allocate.call_count, 1)
+            instance.prepare(769)
+            self.assertIsNone(instance.recent)
+            cuda.mem_get_info.side_effect = [(threshold, 0), (1024 << 20, 0)]
+            instance.prepare(768)
+            self.assertEqual(instance.recent.slots, 76)
+            self.assertIsNone(instance.reason)
+            instance.prepare(769)
+            cuda.mem_get_info.side_effect = [(threshold, 0), ((1024 << 20) - 1, 0), (2100 << 20, 0)]
+            instance.prepare(768)
+            self.assertEqual((instance.reason, instance.recent.slots), ("large_headroom", 16))
+            instance.prepare(769)
+            cuda.mem_get_info.side_effect = [(threshold, 0), (2100 << 20, 0)] * 2
+            allocate.side_effect = [
+                cuda.OutOfMemoryError(),
+                SimpleNamespace(slots=16),
+                cuda.OutOfMemoryError(),
+                cuda.OutOfMemoryError(),
+            ]
+            instance.prepare(768)
+            self.assertEqual((instance.reason, instance.recent.slots), ("large_oom", 16))
+            instance.prepare(769)
+            instance.prepare(768)
+            self.assertIsNone(instance.recent)
+            self.assertEqual(instance.status()["optional_ooms"], 3)
+            cuda.mem_get_info.side_effect = [(threshold, 0)]
+            allocate.side_effect = RuntimeError("CUDA failure")
+            with self.assertRaisesRegex(RuntimeError, "CUDA failure"):
+                instance.prepare(768)
+
     def test_extra_cache_after_large_input(self):
         experts = importlib.import_module("torifuda.experts")
         cuda = experts.torch.cuda
@@ -260,6 +365,7 @@ class LifecycleTests(unittest.TestCase):
         experts.torch.cuda.OutOfMemoryError = MockOOM
         for q4, slots in ((False, 5), (True, 16)):
             e = experts.Experts.__new__(experts.Experts)
+            e.requested, e.optional_ooms = "standard", 0
             e.share, e.cache, e.q4, e.recent = Mock(), Mock(shape=(40, 20, 123)), q4, None
             with (
                 self.subTest(q4=q4),

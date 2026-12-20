@@ -3,9 +3,20 @@
 import argparse
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
-from .system import ISA_CHOICES, CleanupNote, SetupError, check_cpu, check_environment, doctor, libraries
+from .system import (
+    ISA_CHOICES,
+    Q4_CACHES,
+    CleanupNote,
+    SetupError,
+    cache_slots,
+    check_cpu,
+    check_environment,
+    doctor,
+    libraries,
+)
 from .verify import verify
 
 
@@ -81,6 +92,7 @@ def serve(model, stream, output, *, single=False, image=None):
 
 
 def run(args):
+    cache_slots(args.format, args.expert_cache)
     check_environment()
     # Read a bounded snapshot once. A path error must not allocate a GPU model.
     if args.command == "decide" and args.file is not None:
@@ -90,19 +102,24 @@ def run(args):
             return 2
     check_cpu(args.cpu_isa)
 
+    @contextmanager
     def factory():
         from .cuda import load_torch
 
         load_torch()
         from .runtime import classifier
 
-        return classifier(
+        with classifier(
             args.source,
             trust=args.trust_model_code,
             warm=args.warm and args.command != "serve",
             format=args.format,
             cpu_isa=args.cpu_isa,
-        )
+            expert_cache=args.expert_cache,
+        ) as model:
+            if args.expert_cache != "standard":
+                model.experts.report = lambda status: emit(sys.stderr, {"expert_cache": status})
+            yield model
 
     if args.command == "serve":
         from .http import serve as http_serve
@@ -117,6 +134,7 @@ def run(args):
                     "cpu_isa": model.cpu_isa,
                     "format": model.format,
                     "gpu": model.gpu,
+                    "expert_cache": model.cache_status,
                 }
             ),
             file=sys.stderr,
@@ -156,6 +174,12 @@ def main(argv=None):
     decide.add_argument("--file", type=Path, help="one JSON request instead of JSON Lines on stdin")
     decide.add_argument("--image", type=Path, help="local PNG or JPEG for --file")
     for command in (decide, server):
+        command.add_argument(
+            "--expert-cache",
+            choices=tuple(Q4_CACHES),
+            default="standard",
+            help="per-layer expert cache (large options require Q4)",
+        )
         command.add_argument("--warm", action="store_true", help="prefetch expert pages at startup")
     args = parser.parse_args(argv)
     try:

@@ -299,7 +299,9 @@ class FilePreflight(unittest.TestCase):
         self.torch = self.enterContext(patch("torifuda.cuda.load_torch"))
         self.enterContext(patch.object(cli, "libraries", return_value=[]))
         self.decode = self.enterContext(patch("base64.b64decode", wraps=base64.b64decode))
-        self.model = Mock(cpu_isa="avx2", format="bf16", gpu={"capability": "8.6"})
+        self.model = Mock(
+            cpu_isa="avx2", format="bf16", gpu={"capability": "8.6"}, cache_status={"requested": "standard"}
+        )
         runtime = self.runtime = Mock()
         runtime.classifier.return_value = nullcontext(self.model)
         self.enterContext(patch.dict(sys.modules, {"torifuda.runtime": runtime}))
@@ -309,6 +311,27 @@ class FilePreflight(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             status = cli.main(["decide", "--source", ".", "--file", str(self.path), *options])
         return status, list(map(json.loads, out.getvalue().splitlines())), err.getvalue()
+
+    def test_cache_argument_and_server_factory(self):
+        for command in ("decide", "serve"):
+            args = [command, "--source", ".", "--expert-cache"]
+            with redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    cli.main(args + ["typo"])
+                self.assertEqual(cli.main(args + ["large-base"]), 1)
+                self.assertIn("require Q4", err.getvalue())
+        self.torch.assert_not_called()
+
+        def server(factory, port, warm):
+            with factory() as model:
+                self.assertIs(model, self.model)
+
+        with patch("torifuda.http.serve", side_effect=server):
+            self.assertEqual(cli.main(args + ["large-recent", "--format", "q4"]), 0)
+        self.assertEqual(self.runtime.classifier.call_args.kwargs["expert_cache"], "large-recent")
+        self.model.classify.return_value = {}, {}
+        self.assertEqual(self.invoke(encode(body()), "--format", "q4", "--expert-cache", "large-base")[0], 0)
+        self.assertEqual(self.runtime.classifier.call_args.kwargs["expert_cache"], "large-base")
 
     def test_early_errors_and_precedence(self):
         bad = body(id="a", questions={"ok": {"type": "noul"}, "bad": {"type": "choice"}})
@@ -401,6 +424,7 @@ class FilePreflight(unittest.TestCase):
                     "libraries": [],
                     "format": "bf16",
                     "gpu": {"capability": "8.6"},
+                    "expert_cache": {"requested": "standard"},
                 },
             )
             if error:

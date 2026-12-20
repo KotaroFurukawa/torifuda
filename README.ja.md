@@ -260,6 +260,29 @@ uv run --frozen --offline torifuda serve --format q4 --source "$CLEF2_Q4" --port
 
 `torifuda-q4-v1` のマニフェストにはモデル、原本の版、配置、サイズと SHA-256 を記録します。精度を変えるのは各層 256 個、全 40 層のルーティング対象の expert だけです。重み 32 個ごとに −8〜7 の符号付き整数を使い、最小二乗で 2 回補正してからスケールを FP16 にします。各 expert は gate/up、down の順で、隣り合う値に 8 を足して下位・上位 4 ビットに収め、末尾にスケールを並べます。1 個は 1,769,472 バイトです。短い入力でも GPU で最大 8 個ずつ BF16 に展開し、CPU は転送準備に使います。40.96 GB の PLE 表は BF16 を維持します。判定や画像処理に使う他のテンソル、語彙・設定・判定ヘッド、コード、モデルのライセンスを含み、未使用の MTP テンソルを省きます。
 
+### 起動時の Expert キャッシュ選択
+
+`decide` と `serve` では `--expert-cache standard|large-base|large-recent`、Python では
+`classifier(Path(source), format="q4", expert_cache="large-base")` のように指定します。
+変更には再起動が必要です。BF16 は `standard`（各層の基本 20 枠と短文用 5 枠）のみです。
+
+| Q4 の指定 | 基本 | 768 トークン以下で追加 |
+|---|---:|---:|
+| `standard`（既定） | 68 | 16 |
+| `large-base` | 128 | 16 |
+| `large-recent` | 68 | 76 |
+
+両案とも全枠確保時に 40 層で 4,050 MiB 増えます。12 GiB 機では `standard` を使ってください。
+`large-base` は起動時に 15,314 MiB、基本枠の確保前には転送・画像・長文用 4,096 MiB を含む
+12,736 MiB の空きが必要です。足りない場合は停止します。`large-recent` は 5,130 MiB の連続領域と
+余裕 1,024 MiB を見込みます。確保できない場合は短文用を 16 枠または 0 枠に減らします。
+長文では短文枠を解放し、次の短文で再確保を試みます。実行中の空きは変動し、判定完了は保証できません。
+
+起動通知の `expert_cache` と Python の `model.cache_status` で、指定名 `requested`、
+確保した `base`・`recent`、短文用の上限 `short_limit` を確認できます。`reason` は初回前が
+`not_started`、全枠確保時が null、長文時が `long_input` で、縮退時は容量・余裕不足や割当失敗の理由が入ります。
+`optional_ooms` は短文枠のメモリ不足による割当失敗の累計です。増設指定時の CLI・サーバーは状態変化も標準エラーに出します。
+
 ### Python の起動時間
 
 通常は `uv sync --locked` を使います。プロセスを何度も起動し直す場合は、代わりに `uv sync --locked --compile-bytecode` を選べます。試験では導入時にバイトコードが約 111 MiB 増えました。連続して判定するなら、一つのモデルを保持すると起動を繰り返さずに済みます。

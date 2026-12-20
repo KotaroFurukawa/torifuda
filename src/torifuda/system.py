@@ -19,6 +19,17 @@ TARGETS = {
 }
 ISA_CHOICES = ("auto", *TARGETS)
 MIN_FREE = 11 * 2**30
+Q4_CACHES = {"standard": (68, 16), "large-base": (128, 16), "large-recent": (68, 76)}
+
+
+def cache_slots(format, expert_cache):
+    if not isinstance(expert_cache, str) or expert_cache not in Q4_CACHES:
+        raise SetupError("Expected expert cache standard, large-base or large-recent")
+    if format == "q4":
+        return Q4_CACHES[expert_cache]
+    if expert_cache != "standard":
+        raise SetupError("Large expert caches require Q4 (--format q4)")
+    return 20, 5
 
 
 class CleanupNote(str):

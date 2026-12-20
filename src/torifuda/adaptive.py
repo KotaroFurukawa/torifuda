@@ -1,4 +1,4 @@
-"""Additional expert slots for short requests on a 12 GiB GPU.
+"""Additional expert slots for short requests with a fixed base cache.
 
 Ranks always refer to the full canonical order, including base cache hits.
 Only non-base rows are eligible for promotion. An active row is never a replacement candidate.

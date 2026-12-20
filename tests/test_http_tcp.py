@@ -84,7 +84,13 @@ def child(mode, port):
             event("loading")
             await_stop()
         try:
-            yield SimpleNamespace(decide=predict, cpu_isa="mock", format="bf16", gpu={"capability": "8.9"})
+            yield SimpleNamespace(
+                decide=predict,
+                cpu_isa="mock",
+                format="bf16",
+                gpu={"capability": "8.9"},
+                cache_status={"requested": "standard"},
+            )
         finally:
             assert threading.get_ident() == owner
             event("closed")
@@ -147,6 +153,7 @@ class LoopbackTests(unittest.TestCase):
                             "cpu_isa": "mock",
                             "format": "bf16",
                             "gpu": {"capability": "8.9"},
+                            "expert_cache": {"requested": "standard"},
                         },
                     )
                 yield

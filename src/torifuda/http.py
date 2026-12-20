@@ -283,6 +283,7 @@ def serve(factory, port, *, warm=False):
             "cpu_isa": model.cpu_isa,
             "format": model.format,
             "gpu": model.gpu,
+            "expert_cache": model.cache_status,
         }
         if not server.stopping:
             print(json.dumps(message), file=sys.stderr, flush=True)

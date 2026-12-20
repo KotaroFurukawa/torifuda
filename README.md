@@ -262,6 +262,31 @@ Conversion reads the verified BF16 files directly. It copies the original Python
 
 The `torifuda-q4-v1` manifest records the model, revision, layout, sizes and SHA-256 hashes. Only the 40 layers of 256 routed experts change precision. Each group of 32 weights uses signed codes from −8 through 7, with two least-squares updates and a final FP16 scale. Each expert stores gate/up then down, adjacent codes offset by 8 in low then high nibbles, then all scales. Each row takes 1,769,472 bytes. The GPU reconstructs up to eight rows at a time in BF16, including for short inputs. CPU staging still runs. The 40.96 GB PLE table stays BF16. The pack includes the other prefill and vision tensors, vocabulary, configs, joint head, module and model license. It omits unused MTP tensors.
 
+### Expert cache at startup
+
+`decide` and `serve` accept `--expert-cache standard|large-base|large-recent`. Python accepts
+`classifier(Path(source), format="q4", expert_cache="large-base")`. Restart to change it.
+BF16 allows only `standard` (20 base slots and 5 optional slots per layer).
+
+| Q4 choice | Base | Optional, up to 768 tokens |
+|---|---:|---:|
+| `standard` (default) | 68 | 16 |
+| `large-base` | 128 | 16 |
+| `large-recent` | 68 | 76 |
+
+Both experiments add 4,050 MiB across 40 layers when fully allocated. Use `standard` on a 12 GiB GPU.
+`large-base` requires 15,314 MiB free at startup and 12,736 MiB before allocating the base, including
+4,096 MiB for staging, images and long inputs. It stops if space is insufficient.
+`large-recent` checks for a 5,130 MiB block plus 1,024 MiB free. It can fall back to 16 or zero
+optional slots. Long inputs release the optional cache. The next short input tries again.
+Free memory can change during execution. These checks cannot guarantee inference will fit.
+
+Check `expert_cache` in the startup message and `model.cache_status` in Python. `requested` selects the
+profile, `base` and `recent` count allocated slots, and `short_limit` is the requested optional capacity.
+`reason` starts at `not_started` and changes to null on full allocation, `long_input` on release or
+a space, headroom or allocation failure code on fallback. `optional_ooms` counts optional allocation
+failures. With either large profile, the CLI and server also report changes on stderr.
+
 ### Python startup
 
 Keep `uv sync --locked` for normal use. If you frequently start new processes, you can instead use `uv sync --locked --compile-bytecode`. This added about 111 MiB of bytecode at install time. Keeping one classifier open avoids repeated startup.

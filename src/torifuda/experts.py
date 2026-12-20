@@ -10,7 +10,36 @@ import torch.nn.functional as F
 from .adaptive import Recent
 from .cpu import Share
 from .kernels import ptr
+from .system import MIN_FREE, Q4_CACHES, SetupError, cache_slots
 from .weights import EXPERT, STRIDE
+
+Q4_SLOT_BYTES = 40 * STRIDE
+BASE_RESERVE = 4096 << 20  # long sequences, images, staging and allocator overhead
+RECENT_RESERVE = 1024 << 20
+
+
+def check_startup_cache(expert_cache, free):
+    if expert_cache == "large-base":
+        extra = Q4_CACHES[expert_cache][0] - Q4_CACHES["standard"][0]
+        require_free(free, MIN_FREE + extra * Q4_SLOT_BYTES)
+
+
+def require_free(free, required):
+    if free < required:
+        raise SetupError(
+            f"large-base needs {required >> 20} MiB free at this stage, "
+            f"found {free >> 20} MiB. Use standard or free GPU memory"
+        )
+
+
+def room_for(required):
+    # Reserved blocks may be fragmented. Count only actual free bytes.
+    cuda = torch.cuda
+    free, _ = cuda.mem_get_info()
+    if free < required and free + cuda.memory_reserved() - cuda.memory_allocated() >= required:
+        cuda.empty_cache()
+        free, _ = cuda.mem_get_info()
+    return free
 
 
 @dataclass
@@ -39,15 +68,27 @@ def extra_available(q4):
 
 
 class Experts:
-    def __init__(self, files, kernels, pool, copy_stream):
+    report = None
+
+    def __init__(self, files, kernels, pool, copy_stream, expert_cache="standard"):
         self.k = kernels
         self.files = files
         self.q4 = files.q4
         self.stage = self.k.host.clef_stage4 if self.q4 else self.k.host.clef_stage
-        self.tile, self.slots = 8, 68 if self.q4 else 20
+        self.tile = 8
+        self.requested = expert_cache
+        self.slots, self.short_slots = cache_slots("q4" if self.q4 else "bf16", expert_cache)
+        self.reason = "not_started"
+        self.optional_ooms = 0
         width, dtype = (STRIDE, torch.uint8) if self.q4 else (EXPERT, torch.bfloat16)
         self.indices = np.full((40, 256), -1, dtype=np.int32)
+        if expert_cache == "large-base":
+            required = self.slots * Q4_SLOT_BYTES + BASE_RESERVE
+            require_free(room_for(required), required)
+        # The base cache is mandatory. Never catch an allocation failure here.
         self.cache = torch.empty((40, self.slots, width), device="cuda", dtype=dtype)
+        if expert_cache == "large-base":
+            require_free(torch.cuda.mem_get_info()[0], BASE_RESERVE)
         self.recent = None
         self.route_host = torch.empty((4096, 8), dtype=torch.int32, pin_memory=True)
         self.routed = torch.cuda.Event()
@@ -63,18 +104,58 @@ class Experts:
         self.serial = 0
         self.share = Share(pool)
 
+    def status(self):
+        return {
+            "requested": self.requested,
+            "base": self.slots,
+            "short_limit": self.short_slots,
+            "recent": self.recent.slots if self.recent is not None else 0,
+            "reason": self.reason,
+            "optional_ooms": self.optional_ooms,
+        }
+
     def prepare(self, tokens):
         self.uploaded = self.hits = self.active = self.fused = 0
         self.restored = self.promoted = 0
         self.share.reset()
+        previous = self.status() if self.report else None
+        self._prepare_recent(tokens)
+        if self.report and previous != self.status():
+            self.report(self.status())
+
+    def _prepare_recent(self, tokens):
         if tokens > 768:
+            # All copies joined the compute stream and infer synchronized it
+            # before returning the previous result. Discard data and indices together.
             self.recent = None
-        elif self.recent is None and extra_available(self.q4):
-            try:
-                self.recent = Recent(16 if self.q4 else 5, width=self.cache.shape[-1], dtype=self.cache.dtype)
-            except torch.cuda.OutOfMemoryError:
-                # Optional only. Base slots, arithmetic and order stay fixed.
-                self.recent = None
+            self.reason = "long_input"
+        elif self.recent is None:
+            self.reason = None
+            if self.requested == "large-recent":
+                required = self.short_slots * Q4_SLOT_BYTES + RECENT_RESERVE
+                if room_for(required) >= required:
+                    self._allocate_recent(self.short_slots)
+                    if self.recent is not None:
+                        if torch.cuda.mem_get_info()[0] >= RECENT_RESERVE:
+                            return
+                        self.recent = None
+                        torch.cuda.empty_cache()
+                        self.reason = "large_headroom"
+                else:
+                    self.reason = "large_space"
+            if extra_available(self.q4):
+                self._allocate_recent(Q4_CACHES["standard"][1] if self.q4 else 5)
+            else:
+                self.reason = self.reason or "standard_space"
+
+    def _allocate_recent(self, slots):
+        try:
+            self.recent = Recent(slots, width=self.cache.shape[-1], dtype=self.cache.dtype)
+        except torch.cuda.OutOfMemoryError:
+            # Only an optional block allocation can fall back. All CUDA
+            # errors from inference, synchronization and the free checks propagate.
+            self.optional_ooms += 1
+            self.reason = "large_oom" if slots == Q4_CACHES["large-recent"][1] else "standard_oom"
 
     def transfer(self, layer, ids, host, dest, threads):
         a, b = self.files.experts[layer]

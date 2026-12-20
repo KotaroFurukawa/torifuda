@@ -2,7 +2,7 @@
 
 **Torifuda v0.2.0（Pre-release）** は 127.0.0.1 だけで待ち受けます。既定は BF16 と CPU 自動選択です。
 検証済み Q4 では下の起動例の `--source "$CLEF2_SRC"` を `--format q4 --source "$CLEF2_Q4"` に替えます。
-CPU を指定するには起動時に `--cpu-isa avx2` または `--cpu-isa avx512` を加えます。変更時は再起動してください。
+CPU を指定するには起動時に `--cpu-isa avx2` または `--cpu-isa avx512` を加えます。Q4 の [Expert キャッシュ](README.ja.md#起動時の-expert-キャッシュ選択)は起動時の `--expert-cache` で選びます。変更には再起動が必要です。HTTP の要求ごとには指定できません。
 
 [構築と検証](README.ja.md)を済ませ、専用 GPU で 1 プロセスだけ起動します。
 

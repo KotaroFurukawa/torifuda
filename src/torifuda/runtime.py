@@ -11,10 +11,10 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 from . import inputs, kernels
-from .experts import Experts
+from .experts import Experts, check_startup_cache
 from .kernels import Kernels, ptr
 from .protocol import CONTEXT, result
-from .system import CleanupNote, SetupError, check_cpu, check_environment, check_gpu
+from .system import CleanupNote, SetupError, cache_slots, check_cpu, check_environment, check_gpu
 from .verify import authorize, load_schema
 from .weights import BASE, ModelFiles
 
@@ -97,16 +97,18 @@ def _on_stream(stream):
 
 
 @contextmanager
-def classifier(source, *, trust=False, warm=False, format="bf16", cpu_isa="auto"):
+def classifier(source, *, trust=False, warm=False, format="bf16", cpu_isa="auto", expert_cache="standard"):
     """Own the process-wide mixer state until the caller exits the context."""
     if not _OWNER.acquire(blocking=False):
         raise SetupError("Only one classifier may be active per process")
     try:
         _ensure_usable()
+        cache_slots(format, expert_cache)
         check_environment()
         check_cpu(cpu_isa)
         _check_torch_settings()
         gpu = check_gpu(torch)
+        check_startup_cache(expert_cache, gpu["free"])
         root = authorize(source, trust, format=format)
         model = _Classifier()
         model.gpu = {key: gpu[key] for key in ("name", "capability", "build_target")}
@@ -114,7 +116,7 @@ def classifier(source, *, trust=False, warm=False, format="bf16", cpu_isa="auto"
         try:
             model.stream, model.copy_stream = _streams()
             with _on_stream(model.stream):
-                model.load(root, format, cpu_isa)
+                model.load(root, format, cpu_isa, expert_cache)
                 if warm:
                     model.files.warm()
             ready = model.active = True
@@ -141,7 +143,15 @@ class _Classifier:
         self.stream = self.copy_stream = self.k = self.executor = self.cpu_pool = None
         self.failed_frames = None
 
-    def load(self, root, format, cpu_isa):
+    @property
+    def cache_status(self):
+        """Snapshot of the configured and effective per-layer capacity."""
+        with self.lock:
+            if not self.active:
+                raise RuntimeError("Classifier closed")
+            return self.experts.status()
+
+    def load(self, root, format, cpu_isa, expert_cache):
         # Reject stale libraries before reading model code or moving weights.
         libraries = kernels.load(cpu_isa)
         self.cpu_isa = libraries[1].cpu_isa
@@ -160,7 +170,7 @@ class _Classifier:
         self.k.checked("init_v2", CONTEXT, CONTEXT)
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.cpu_pool = ThreadPoolExecutor(max_workers=1)
-        self.experts = Experts(self.files, self.k, self.cpu_pool, self.copy_stream)
+        self.experts = Experts(self.files, self.k, self.cpu_pool, self.copy_stream, expert_cache)
         torch.cuda.synchronize()
 
     def close(self, primary=None):
