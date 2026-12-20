@@ -77,6 +77,11 @@ def child(mode, port):
         event(f"done {index}")
         return decide(request)
 
+    def load_torch():
+        if mode == "importing":
+            event("importing")
+            await_stop()
+
     @contextmanager
     def factory(*args, **kwargs):
         assert threading.get_ident() == owner
@@ -110,7 +115,7 @@ def child(mode, port):
         patch.object(http, "Server", Observed),
         patch.object(cli, "check_cpu"),
         patch.object(cli, "check_environment"),
-        patch.object(cuda, "load_torch"),
+        patch.object(cuda, "load_torch", load_torch),
         patch.dict(sys.modules, {"torifuda.runtime": SimpleNamespace(classifier=factory)}),
     ):
         result = cli.main(["serve", "--source", ".", "--port", port])
@@ -142,7 +147,7 @@ class LoopbackTests(unittest.TestCase):
                 bound = int(self.line(self.proc.stdout))
                 self.address = http.HOST, bound
                 self.assertEqual(port or bound, bound)
-                if mode != "loading":
+                if mode not in ("importing", "loading"):
                     message = self.line(self.proc.stderr)
                     self.assertTrue(message.startswith("{"), message)
                     self.assertEqual(
@@ -160,7 +165,7 @@ class LoopbackTests(unittest.TestCase):
                 out, err = self.proc.communicate(timeout=LIMIT)
                 failed = mode == "failure"
                 self.assertEqual(err, b"torifuda: serve failed (RuntimeError)\n" if failed else b"")
-                self.assertEqual(out, b"closed\n")
+                self.assertEqual(out, b"" if mode == "importing" else b"closed\n")
                 self.assertEqual(self.proc.returncode, int(failed))
                 self.refused()
             finally:
@@ -211,6 +216,11 @@ class LoopbackTests(unittest.TestCase):
 
     def release(self):
         self.proc.stdin.write(b"+")
+
+    def test_stop_during_import_skips_model_load(self):
+        with self.running("importing"):
+            self.expect("importing")
+            self.proc.terminate()
 
     def test_startup_signals_and_restart(self):
         for sig in (signal.SIGINT, signal.SIGTERM):

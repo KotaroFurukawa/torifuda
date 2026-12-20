@@ -102,13 +102,17 @@ def run(args):
             return 2
     check_cpu(args.cpu_isa)
 
-    @contextmanager
     def factory():
         from .cuda import load_torch
 
         load_torch()
         from .runtime import classifier
 
+        # Let the HTTP owner observe stop signals after imports, before loading weights.
+        return session(classifier)
+
+    @contextmanager
+    def session(classifier):
         with classifier(
             args.source,
             trust=args.trust_model_code,
