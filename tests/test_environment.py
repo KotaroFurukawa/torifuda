@@ -48,6 +48,7 @@ with patch.object(build, 'check_cpu'), patch('ctypes.CDLL') as cdll:
 """
         for key, value in (
             ("STRATA_Q4_NO_CHUNK", ""),
+            ("STRATA_SM89_PERF", "1"),
             ("STRATA_GDN_CHUNK_PROF", ""),
             ("STRATA_Q4_PF_GDN_TC", "0"),
             ("STRATA_QSA_WARD_LSA", "1"),
@@ -95,6 +96,7 @@ with patch.object(build, 'check_cpu'), patch('ctypes.CDLL') as cdll:
         for key in (
             "STRATA_EMULATE_CC",
             "STRATA_SM86_PERF",
+            "STRATA_SM89_PERF",
             "STRATA_Q4_GDN_TC_TILES",
             "STRATA_Q4_M_NORM_FUSE",
             "STRATA_GDN_BV8",

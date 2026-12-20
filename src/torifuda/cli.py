@@ -111,7 +111,13 @@ def run(args):
     with factory() as model:
         print(
             json.dumps(
-                {"ready": True, "libraries": libraries(), "cpu_isa": model.cpu_isa, "format": model.format}
+                {
+                    "ready": True,
+                    "libraries": libraries(),
+                    "cpu_isa": model.cpu_isa,
+                    "format": model.format,
+                    "gpu": model.gpu,
+                }
             ),
             file=sys.stderr,
             flush=True,

@@ -124,7 +124,7 @@ class LifecycleTests(unittest.TestCase):
             patch.multiple(
                 runtime,
                 check_cpu=lambda _: None,
-                check_gpu=lambda _: None,
+                check_gpu=lambda _: {"name": "test", "capability": "8.9", "build_target": "86-real"},
                 authorize=lambda *_, **kw: self.root,
                 load_schema=lambda _: SimpleNamespace(JointSchemaHead=Head),
                 load_file=read_head,

@@ -29,13 +29,14 @@ class SetupError(RuntimeError):
     """Safe diagnostic for an unmet setup requirement."""
 
 
-# Strata's q4_lite CUDA prefill on sm_86. Recheck these entry switches
+# Strata's q4_lite CUDA prefill on sm_86 / sm_89. Recheck these entry switches
 # when changing the gitlink, geometry, KV format or supported devices.
 _PREFILL_SWITCHES = (
     # Device dispatch (emulate.hpp, nv8211.hpp).
     "STRATA_EMULATE_CC",
     "STRATA_NV8211",
     "STRATA_SM86_PERF",
+    "STRATA_SM89_PERF",
     # q4_gdn.cu, q4_gdn_tc.cu and the remainder in verify_kernels.cu.
     "STRATA_Q4_NO_CHUNK",
     "STRATA_Q4_PF_GDN_TC",
@@ -112,11 +113,11 @@ def check_cpu(request="auto", built=tuple(TARGETS)):
 
 
 def check_gpu(torch):
-    from .cuda import runtime
+    from .cuda import COMPONENTS, runtime
 
     loaded = runtime(torch)
     count = torch.cuda.device_count()
-    select = "Select exactly one sm_86 GPU with CUDA_VISIBLE_DEVICES and restart"
+    select = "Select exactly one sm_86 or sm_89 (experimental) GPU with CUDA_VISIBLE_DEVICES and restart"
     if count == 0:
         raise SetupError(f"0 visible CUDA GPUs. Check the NVIDIA driver and GPU access. {select}")
     if count != 1:
@@ -125,7 +126,7 @@ def check_gpu(torch):
     major, minor = torch.cuda.get_device_capability()
     capability = f"{major}.{minor}"
     device = f"{name} (compute capability {capability})"
-    if (major, minor) != (8, 6):
+    if (major, minor) not in ((8, 6), (8, 9)):
         raise SetupError(f"Unsupported GPU {device}. {select}")
     free, total = torch.cuda.mem_get_info()
     if free < MIN_FREE:
@@ -136,6 +137,7 @@ def check_gpu(torch):
     return {
         "name": name,
         "capability": capability,
+        "build_target": COMPONENTS["arch"],
         "free": free,
         "total": total,
         "torch_cuda": torch.version.cuda,

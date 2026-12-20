@@ -6,14 +6,14 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 **v0.2.0（Pre-release）** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
 
-この開発ブランチでは、公開版 v0.2.0 に GPU とモデル同意の診断を追加しました。GPU の対応範囲は同じです。
+この開発ブランチでは、公開版 v0.2.0 に GPU とモデル同意の診断を追加しました。RTX 4090 も試験対象に加えました。公開版 v0.2.0 は計算能力 8.9 を拒否します。以前の RTX 4090 での動作報告は独自に修正した v0.2.0 によるもので、この開発版での確認はこれからです。
 
 ## 原本を入手する前に
 
 | 項目 | 確認した構成と制約 |
 |---|---|
 | ホスト | AVX2・FMA 対応の Linux x86-64。試験機は AVX-512 搭載の Xeon Silver 4108。試験機の RAM は約 93 GiB。最低容量は未確定です。 |
-| GPU | 可視の sm_86 を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB 以上の空きが必要です。他の sm_86 GPU での動作は未確認です。他の GPU 利用は止めておきます。 |
+| GPU | 計算能力 8.6 または 8.9（試験対応）の可視 GPU を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB 以上の空きが必要です。その他の機種 での動作は未確認です。他の GPU 利用は止めておきます。 |
 | ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
 | 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
 | 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
@@ -142,7 +142,7 @@ uv run --frozen --offline torifuda doctor
 |---|---|
 | 可視 GPU が 0 枚 | NVIDIA ドライバー、GPU へのアクセス権、`CUDA_VISIBLE_DEVICES` を確認します。 |
 | 複数枚 | 対象の番号が 0 なら `export CUDA_VISIBLE_DEVICES=0` を設定してから新しいプロセスで再確認します。 |
-| 未対応の計算能力 | 計算能力 8.6 の GPU を選びます。8.9 などは対象外です。 |
+| 未対応の計算能力 | 計算能力 8.6 または 8.9 の GPU を選びます。 |
 | 空き VRAM 不足 | 自分の GPU 作業の終了を待ち、11 GiB 以上の空きを確保して再試行します。 |
 
 **Git の submodule を使う場合**は `uv run --frozen --offline torifuda build` を実行します。
@@ -153,7 +153,9 @@ uv run --frozen --offline torifuda doctor
 uv run --frozen --offline torifuda build --strata-source "$PWD/../Strata"
 ```
 
-構築・判定時は [Strata の prefill 経路を選ぶ変数](src/torifuda/system.py)を未設定にしてください。`STRATA_Q4_NO_CHUNK` は空文字でも経路が変わります。`STRATA_GDN_CHUNK_PROF` も空文字で有効になり、64〜127 トークンでは JSON Lines に計測結果が混入し得ます。`STRATA_Q4_PF_GDN_TC`、`STRATA_QSA_WARD_LSA` なども含め、ライブラリを読む前に変数名だけを示して停止します。ネイティブ側から見える環境を調べ、変数の削除は行いません。Strata 自身は `STRATA_ROPE_TABLE=1` を設定し、`STRATA_ATTN_DAILY` がなければ補います。既存の RoPE 設定が異なる場合は上書き前に停止します。上流の既定値のまま同じプロセスで再生成できます。
+ビルド対象は引き続き `86-real` です。`doctor` の結果や CLI・サーバーの標準エラーの起動通知で `gpu.build_target` と実機の `gpu.name`・`gpu.capability` を区別できます。Python では classifier の `gpu` 辞書で確認できます。
+
+構築・判定時は [Strata の prefill 経路を選ぶ変数](src/torifuda/system.py)を未設定にしてください。`STRATA_Q4_NO_CHUNK` は空文字でも経路が変わります。`STRATA_GDN_CHUNK_PROF` も空文字で有効になり、64〜127 トークンでは JSON Lines に計測結果が混入し得ます。`STRATA_SM89_PERF`、`STRATA_Q4_PF_GDN_TC`、`STRATA_QSA_WARD_LSA` なども含め、ライブラリを読む前に変数名だけを示して停止します。ネイティブ側から見える環境を調べ、変数の削除は行いません。Strata 自身は `STRATA_ROPE_TABLE=1` を設定し、`STRATA_ATTN_DAILY` がなければ補います。既存の RoPE 設定が異なる場合は上書き前に停止します。上流の既定値のまま同じプロセスで再生成できます。
 
 拒否された場合は、該当する変数を解除してから新しいプロセスで実行してください。初回の判断を保持する処理があります。利用中は別スレッドからも環境を変更しないでください。
 

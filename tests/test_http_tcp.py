@@ -84,7 +84,7 @@ def child(mode, port):
             event("loading")
             await_stop()
         try:
-            yield SimpleNamespace(decide=predict, cpu_isa="mock", format="bf16")
+            yield SimpleNamespace(decide=predict, cpu_isa="mock", format="bf16", gpu={"capability": "8.9"})
         finally:
             assert threading.get_ident() == owner
             event("closed")
@@ -141,7 +141,13 @@ class LoopbackTests(unittest.TestCase):
                     self.assertTrue(message.startswith("{"), message)
                     self.assertEqual(
                         json.loads(message),
-                        {"ready": True, "port": bound, "cpu_isa": "mock", "format": "bf16"},
+                        {
+                            "ready": True,
+                            "port": bound,
+                            "cpu_isa": "mock",
+                            "format": "bf16",
+                            "gpu": {"capability": "8.9"},
+                        },
                     )
                 yield
                 out, err = self.proc.communicate(timeout=LIMIT)

@@ -106,9 +106,10 @@ def classifier(source, *, trust=False, warm=False, format="bf16", cpu_isa="auto"
         check_environment()
         check_cpu(cpu_isa)
         _check_torch_settings()
-        check_gpu(torch)
+        gpu = check_gpu(torch)
         root = authorize(source, trust, format=format)
         model = _Classifier()
+        model.gpu = {key: gpu[key] for key in ("name", "capability", "build_target")}
         ready = False
         try:
             model.stream, model.copy_stream = _streams()

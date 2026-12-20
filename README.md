@@ -6,14 +6,14 @@ English · [日本語](README.ja.md)
 
 **v0.2.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
-This development branch adds GPU and model consent diagnostics to the v0.2.0 pre-release. The supported GPU range is unchanged.
+This development branch adds GPU and model consent diagnostics to the v0.2.0 pre-release. It also enables experimental RTX 4090 support. The published v0.2.0 rejects capability 8.9. Earlier RTX 4090 results used an independently patched v0.2.0. This branch still needs testing on that GPU.
 
 ## Before downloading weights
 
 | Requirement | Tested configuration and limits |
 |---|---|
 | System | Linux x86-64 with AVX2 and FMA. Tested on a Xeon Silver 4108 with AVX-512. About 93 GiB of RAM on the test machine. Minimum RAM is unknown. |
-| GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. Other sm_86 GPUs are untested. Leave the GPU idle. |
+| GPU | One visible GPU with compute capability 8.6 or 8.9 (experimental). Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. Other models are untested. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
 | Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. No Q8 weights, video, multiple images, batching or text generation. |
@@ -144,7 +144,7 @@ Proceed when `errors` is an empty array. Read the `doctor` JSON on stdout. Start
 |---|---|
 | Zero visible GPUs | Check the NVIDIA driver, GPU access and `CUDA_VISIBLE_DEVICES`. |
 | Multiple GPUs | If device 0 is the intended GPU, run `export CUDA_VISIBLE_DEVICES=0` and check again in a fresh process. |
-| Unsupported compute capability | Select a GPU with compute capability 8.6. Other capabilities, including 8.9, are unsupported. |
+| Unsupported compute capability | Select a GPU with compute capability 8.6 or 8.9. |
 | Insufficient VRAM | Wait for your other GPU work to finish. Retry with at least 11 GiB free. |
 
 For a **Git clone with its submodule**, run `uv run --frozen --offline torifuda build`.
@@ -155,7 +155,9 @@ For **`torifuda.tar`**, use the sibling Strata checkout below. You can substitut
 uv run --frozen --offline torifuda build --strata-source "$PWD/../Strata"
 ```
 
-Leave the [Strata prefill switches](src/torifuda/system.py) unset for both build and inference. Even an empty `STRATA_Q4_NO_CHUNK` changes dispatch. Even an empty `STRATA_GDN_CHUNK_PROF` can mix timing lines into JSON Lines output for 64–127 token requests. Torifuda rejects these settings by name before loading the libraries, including `STRATA_Q4_PF_GDN_TC` and `STRATA_QSA_WARD_LSA`. It checks the native process environment without removing variables. Strata sets `STRATA_ROPE_TABLE=1` and supplies `STRATA_ATTN_DAILY` if absent. An existing conflicting RoPE setting is rejected before Strata can overwrite it. Both defaults allow reuse in the same process.
+The build target stays `86-real`. Compare `gpu.build_target` with `gpu.name` and `gpu.capability` in the doctor report, the CLI or server startup message on stderr, or the Python classifier’s `gpu` dictionary.
+
+Leave the [Strata prefill switches](src/torifuda/system.py) unset for both build and inference. Even an empty `STRATA_Q4_NO_CHUNK` changes dispatch. Even an empty `STRATA_GDN_CHUNK_PROF` can mix timing lines into JSON Lines output for 64–127 token requests. Torifuda rejects these settings by name before loading the libraries, including `STRATA_SM89_PERF`, `STRATA_Q4_PF_GDN_TC` and `STRATA_QSA_WARD_LSA`. It checks the native process environment without removing variables. Strata sets `STRATA_ROPE_TABLE=1` and supplies `STRATA_ATTN_DAILY` if absent. An existing conflicting RoPE setting is rejected before Strata can overwrite it. Both defaults allow reuse in the same process.
 
 If a setting is rejected, unset it before starting a fresh process. Some native decisions persist after the first call. Keep the environment stable while using Torifuda, including in other threads.
 

@@ -155,7 +155,7 @@ When zstd is available, TypeSafe defaults to compressing bodies of 1,024 bytes o
 ## Lifecycle
 
 - If startup fails, check stderr and the exit code. Exit before `ready` means startup failed or was interrupted. Check `ss -ltn 'sport = :8000'` and look for another process loading on that port. A loading server does not yet appear as a listener. If the port is occupied, choose a free one or use `--port 0` and update the client URL.
-- For missing consent, read the model code and follow the [verification steps](README.md#prepare-the-original-bf16-release) only if you trust it. For a GPU error, run `uv run --frozen --offline torifuda doctor --runtime-only` and check visibility, capability 8.6 and at least 11 GiB free.
+- For missing consent, read the model code and follow the [verification steps](README.md#prepare-the-original-bf16-release) only if you trust it. For a GPU error, run `uv run --frozen --offline torifuda doctor --runtime-only` and check visibility, capability 8.6 or 8.9 (experimental RTX 4090), and at least 11 GiB free.
 - Stop with Ctrl+C or send SIGTERM to the server. Once the old process has exited and released the GPU, rerun the command at the top with the same port and wait for a new `ready`.
 
 Torifuda reserves the loopback port before loading Torch and starts listening after model

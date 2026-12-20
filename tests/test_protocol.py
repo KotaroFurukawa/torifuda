@@ -299,7 +299,7 @@ class FilePreflight(unittest.TestCase):
         self.torch = self.enterContext(patch("torifuda.cuda.load_torch"))
         self.enterContext(patch.object(cli, "libraries", return_value=[]))
         self.decode = self.enterContext(patch("base64.b64decode", wraps=base64.b64decode))
-        self.model = Mock(cpu_isa="avx2", format="bf16")
+        self.model = Mock(cpu_isa="avx2", format="bf16", gpu={"capability": "8.6"})
         runtime = self.runtime = Mock()
         runtime.classifier.return_value = nullcontext(self.model)
         self.enterContext(patch.dict(sys.modules, {"torifuda.runtime": runtime}))
@@ -394,7 +394,14 @@ class FilePreflight(unittest.TestCase):
             self.runtime.classifier.assert_called_once()
             self.model.classify.assert_called_once_with(request)
             self.assertEqual(
-                json.loads(err), {"ready": True, "cpu_isa": "avx2", "libraries": [], "format": "bf16"}
+                json.loads(err),
+                {
+                    "ready": True,
+                    "cpu_isa": "avx2",
+                    "libraries": [],
+                    "format": "bf16",
+                    "gpu": {"capability": "8.6"},
+                },
             )
             if error:
                 self.assertEqual((status, item), (2, {"id": "tag", "line": 1, "error": error}))

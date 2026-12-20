@@ -277,7 +277,13 @@ def serve(factory, port, *, warm=False):
         server.stopping = True
 
     def ready(bound):
-        message = {"ready": True, "port": bound, "cpu_isa": model.cpu_isa, "format": model.format}
+        message = {
+            "ready": True,
+            "port": bound,
+            "cpu_isa": model.cpu_isa,
+            "format": model.format,
+            "gpu": model.gpu,
+        }
         if not server.stopping:
             print(json.dumps(message), file=sys.stderr, flush=True)
 

@@ -680,17 +680,22 @@ class EnvironmentTests(unittest.TestCase):
         torch = SimpleNamespace(cuda=cuda, version=SimpleNamespace(cuda="12.6"))
         cuda.device_count.return_value = 1
         cuda.get_device_name.return_value = "Example GPU"
-        for minor in (0, 9):
-            cuda.get_device_capability.return_value = (8, minor)
-            with self.assertRaisesRegex(SetupError, rf"Example GPU.*8\.{minor}.*sm_86.*CUDA_VISIBLE_DEVICES"):
+        for major, minor in ((7, 5), (8, 0), (8, 7), (9, 0), (12, 0)):
+            cuda.get_device_capability.return_value = (major, minor)
+            with self.assertRaisesRegex(
+                SetupError, rf"Example GPU.*{major}\.{minor}.*sm_86.*sm_89.*CUDA_VISIBLE_DEVICES"
+            ):
                 system.check_gpu(torch)
         cuda.mem_get_info.assert_not_called()
-        cuda.get_device_capability.return_value = (8, 6)
-        cuda.mem_get_info.return_value = (11 << 30) - 1, 12 << 30
-        with self.assertRaisesRegex(SetupError, r"Example GPU.*8\.6.*11263 MiB.*11 GiB.*[Ff]ree"):
-            system.check_gpu(torch)
-        cuda.mem_get_info.return_value = 11 << 30, 12 << 30
-        report = system.check_gpu(torch)
-        self.assertEqual(report["name"], "Example GPU")
-        self.assertEqual(report["capability"], "8.6")
-        self.assertEqual(report["free"], 11 << 30)
+        for minor in (6, 9):
+            cuda.get_device_capability.return_value = (8, minor)
+            cuda.mem_get_info.return_value = (11 << 30) - 1, 12 << 30
+            with self.assertRaisesRegex(SetupError, rf"Example GPU.*8\.{minor}.*11263 MiB.*11 GiB.*[Ff]ree"):
+                system.check_gpu(torch)
+            for free in (11 << 30, (11 << 30) + 1):
+                cuda.mem_get_info.return_value = free, 12 << 30
+                report = system.check_gpu(torch)
+                self.assertEqual(report["name"], "Example GPU")
+                self.assertEqual(report["capability"], f"8.{minor}")
+                self.assertEqual(report["build_target"], "86-real")
+                self.assertEqual(report["free"], free)
