@@ -1,8 +1,10 @@
 """Exercise request framing without opening network sockets."""
 
+import errno
 import io
 import json
 import signal
+import socket
 import threading
 import unittest
 import weakref
@@ -38,6 +40,29 @@ class HTTPTests(unittest.TestCase):
         self.enterContext(patch.object(http.socket, "getfqdn", return_value="localhost"))
         self.server = self.enterContext(http.Server(8000))
         self.server.server_bind()
+
+    def test_reuse_only_after_address_conflict(self):
+        # A fresh port must be exclusive from bind time, including on kernels
+        # where changing SO_REUSEADDR later does not prevent a second bind.
+        reuse = (socket.SOL_SOCKET, socket.SO_REUSEADDR)
+        self.assertFalse(any(call.args == (*reuse, 1) for call in self.sock.setsockopt.call_args_list))
+        attempts = []
+        self.sock.reset_mock()
+
+        def bind(address):
+            attempts.append((address, self.sock.setsockopt.call_args))
+            if len(attempts) == 1:
+                raise OSError(errno.EADDRINUSE, "occupied")
+
+        self.sock.bind.side_effect = bind
+        with http.Server(8000) as server:
+            server.server_bind()
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0], ((http.HOST, 8000), None))
+            self.assertEqual(attempts[1][0], (http.HOST, 8000))
+            self.assertEqual(attempts[1][1].args, (*reuse, 1))
+            self.sock.setsockopt.assert_called_with(*reuse, 0)
+            self.sock.listen.assert_not_called()
 
     def test_port_conflict_precedes_factory(self):
         self.sock.bind.side_effect = OSError

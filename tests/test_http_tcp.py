@@ -213,6 +213,24 @@ class LoopbackTests(unittest.TestCase):
             with self.running("idle", self.address[1]):
                 self.proc.send_signal(sig)
 
+    def test_fixed_port_loading_and_immediate_restart(self):
+        with self.running("idle"):
+            self.proc.terminate()
+        port = self.address[1]
+        for _ in range(2):
+            with self.running("loading", port):
+                self.expect("loading")
+                self.refused()
+                with http.Server(port) as other, self.assertRaises(OSError) as conflict:
+                    other.server_bind()
+                self.assertEqual(conflict.exception.errno, errno.EADDRINUSE)
+                self.proc.terminate()
+            with self.running("restart", port):
+                self.response(self.queue(2), 200)
+                self.expect("start 2")
+                self.expect("done 2")
+                self.proc.terminate()
+
     def test_waiting_stop(self):
         with self.running("waiting"):
             waiting = self.queue(1)

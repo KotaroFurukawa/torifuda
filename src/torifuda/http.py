@@ -1,5 +1,6 @@
 """Local SystemOne adapter. Only the owner thread touches the classifier."""
 
+import errno
 import json
 import signal
 import socket
@@ -116,6 +117,10 @@ TIMED_OUT = (504, {"error": "decision_timeout"})
 class Server(ThreadingMixIn, HTTPServer):
     """Bound both sockets and buffered bodies. Bind only to IPv4 loopback."""
 
+    # Setting SO_REUSEADDR even briefly before the first bind can leave
+    # a fresh port shareable during model loading on some Linux kernels.
+    allow_reuse_address = False
+
     def __init__(self, port):
         self.slots = threading.BoundedSemaphore(CONNECTIONS)
         self.pending = OrderedDict()
@@ -125,9 +130,15 @@ class Server(ThreadingMixIn, HTTPServer):
         super().__init__((HOST, port), Handler, bind_and_activate=False)
 
     def server_bind(self):
-        super().server_bind()
-        # Keep another SO_REUSEADDR server from sharing this port while loading.
-        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        try:
+            super().server_bind()
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or not self.server_address[1]:
+                raise
+            # A fixed-port restart can still have connections in TIME_WAIT.
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            super().server_bind()
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
         self.hosts = {f"{name}:{self.server_port}" for name in (HOST, "localhost")}
         if self.server_port == 80:
             self.hosts.update((HOST, "localhost"))
