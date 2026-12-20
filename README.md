@@ -6,6 +6,8 @@ English · [日本語](README.ja.md)
 
 **v0.2.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
+This development branch adds GPU and model consent diagnostics to the v0.2.0 pre-release. The supported GPU range is unchanged.
+
 ## Before downloading weights
 
 | Requirement | Tested configuration and limits |
@@ -17,6 +19,18 @@ English · [日本語](README.ja.md)
 | Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. No Q8 weights, video, multiple images, batching or text generation. |
 
 The classifier uses local files and CPU memory. Keep the selected model directory available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
+
+### Check the host without weights
+
+Check the tools and GPU first. Then get the source and run `doctor`, the build and `doctor --runtime-only` below. None of these steps needs the model.
+
+```bash
+cmake --version
+uv python find 3.12
+nvidia-smi --query-gpu=index,name,compute_cap,memory.free --format=csv
+```
+
+Ubuntu 22.04 ships CMake 3.22.x. Put CMake 3.24 or later first on `PATH`. If Python 3.12 is missing, use `uv python install 3.12` and leave the system Python in place. The test host ran Ubuntu 24.04 with a custom Linux 7.4.0-rc2 kernel and glibc 2.39. We have not run the full procedure on Ubuntu 22.04.
 
 ## Upgrade from v0.1.0
 
@@ -43,40 +57,64 @@ In a separate comparison with joint questions on 88 appliance cases, BF16 (`ad0f
 differed from the pinned Cloudflare reference on 5 of 1,590 answers and from Q4 (`2eff211`)
 on 7. Client compatibility does not guarantee identical predictions.
 
+See the [HTTP guide](HTTP.md#direct-connection-tests) for direct BF16 and standalone Q4 tests with systemone-client 0.1.0 and typesafe-sdk 0.7.6 (sync and async) and jev-systemone 0.1.1. Use TypeSafe with JSON for images. See [Lifecycle](HTTP.md#lifecycle) to stop and restart on the same port.
+
 ## Get the source
 
 Choose one route. If you already have Torifuda 0.2.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
 
 ### From `torifuda.tar`
 
-Compare `sha256sum torifuda.tar` and `git get-tar-commit-id < torifuda.tar` with the distributor's SHA-256 and commit. Automatically generated source archives lack `STRATA_REVISION`. Run `tar -xkf torifuda.tar` in an empty directory and `cd ./torifuda-0.2.0` to enter **`torifuda-0.2.0/`**.
-
-The archive omits the Strata sources. To get the pinned revision in a new sibling directory, run the following from the extracted Torifuda directory. Continue to [Build Torifuda](#build-torifuda) once the checkout succeeds.
+Start in an empty directory with only the distributor’s `torifuda.tar`. In Bash, set `TORIFUDA_SHA256` and `TORIFUDA_COMMIT` to the distributor’s SHA-256 and full commit ID for that exact archive. Automatically generated source archives lack `STRATA_REVISION`.
 
 ```bash
 (
   set -euo pipefail
-  mkdir ../Strata
-  git clone --no-checkout https://github.com/Niko1221/Strata.git ../Strata
-  git -C ../Strata checkout --detach "$(cat STRATA_REVISION)"
+  printf '%s  torifuda.tar\n' "${TORIFUDA_SHA256:?}" | sha256sum -c -
+  test "$(git get-tar-commit-id < torifuda.tar)" = "${TORIFUDA_COMMIT:?}"
+  test ! -e torifuda-0.2.0 && test ! -L torifuda-0.2.0 || exit 1
+  mkdir Strata
+  tar -xkf torifuda.tar
+  pin=$(cat torifuda-0.2.0/STRATA_REVISION)
+  test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
+  git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
+  git -C Strata checkout --detach "$pin"
+  test "$(git -C Strata rev-parse HEAD)" = "$pin" || { echo 'Wrong Strata commit' >&2; exit 1; }
+  test "$(git -C Strata rev-parse 'HEAD^{tree}')" = 48adcb9b3df1beb459c23b6779a2b9e830115020 || {
+    echo 'Wrong Strata tree' >&2
+    exit 1
+  }
+  echo 'Torifuda + Strata OK'
 )
 ```
 
+After `Torifuda + Strata OK`, run `cd ./torifuda-0.2.0` to enter **`torifuda-0.2.0/`** and continue to [Build Torifuda](#build-torifuda).
+
 ### From Git
 
-Set `TORIFUDA_REPO` to the URL or path of your Torifuda Git repository. Set `TORIFUDA_COMMIT` to the full v0.2.0 commit ID from the distributor. Run in a new Bash shell in an empty directory. Use a trusted checkout. A plain ZIP lacks the Git reference needed for this build.
+Set `TORIFUDA_REPO` to the URL or path of your Torifuda Git repository. Set `TORIFUDA_COMMIT` to the full commit ID for the selected revision. Run in a new Bash shell in an empty directory. Use a trusted checkout. A plain ZIP lacks the Git reference needed for this build.
 
 ```bash
-set -euo pipefail
-git clone --no-checkout "$TORIFUDA_REPO" torifuda
-cd ./torifuda
-git checkout --detach "${TORIFUDA_COMMIT:?}"
-test "$(git rev-parse HEAD)" = "$TORIFUDA_COMMIT"
-git submodule update --init --recursive
-git submodule status -- third_party/strata
-git rev-parse HEAD:third_party/strata
-git -C third_party/strata rev-parse HEAD 'HEAD^{tree}'
+(
+  set -euo pipefail
+  mkdir torifuda
+  git clone --no-checkout "${TORIFUDA_REPO:?}" torifuda
+  cd ./torifuda
+  git checkout --detach "${TORIFUDA_COMMIT:?}"
+  test "$(git rev-parse HEAD)" = "$TORIFUDA_COMMIT"
+  pin=$(git rev-parse HEAD:third_party/strata)
+  test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
+  git submodule update --init --recursive
+  test "$(git -C third_party/strata rev-parse HEAD)" = "$pin" || { echo 'Wrong Strata commit' >&2; exit 1; }
+  test "$(git -C third_party/strata rev-parse 'HEAD^{tree}')" = 48adcb9b3df1beb459c23b6779a2b9e830115020 || {
+    echo 'Wrong Strata tree' >&2
+    exit 1
+  }
+  echo 'Torifuda + Strata OK'
+)
 ```
+
+After `Torifuda + Strata OK`, run `cd ./torifuda`. For either route, stop before building if a check fails. Preserve local changes, check the source and revision and retry in a new empty directory.
 
 For an existing clone without submodules, or after changing versions, preserve local changes and run `git submodule update --init --recursive` in the clean clone. Avoid `--remote`.
 
@@ -96,9 +134,18 @@ export CUDACXX="$CUDAToolkit_ROOT/bin/nvcc"
 Run from the Torifuda root. The initial sync needs dependency access. Check the JSON from `doctor` for `build_errors` (tools) and `runtime_errors` (CPU, Torch, GPU and Runtime). Check free space on the model volume separately.
 
 ```bash
-uv sync --locked
+uv sync --locked --python 3.12
 uv run --frozen --offline torifuda doctor
 ```
+
+Proceed when `errors` is an empty array. Read the `doctor` JSON on stdout. Startup messages and CLI diagnostics go to stderr.
+
+| In `runtime_errors` | Next step |
+|---|---|
+| Zero visible GPUs | Check the NVIDIA driver, GPU access and `CUDA_VISIBLE_DEVICES`. |
+| Multiple GPUs | If device 0 is the intended GPU, run `export CUDA_VISIBLE_DEVICES=0` and check again in a fresh process. |
+| Unsupported compute capability | Select a GPU with compute capability 8.6. Other capabilities, including 8.9, are unsupported. |
+| Insufficient VRAM | Wait for your other GPU work to finish. Retry with at least 11 GiB free. |
 
 For a **Git clone with its submodule**, run `uv run --frozen --offline torifuda build`.
 
@@ -189,7 +236,7 @@ After review, run the following to verify every file's size and SHA-256 and reco
 uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-code
 ```
 
-Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. Giving the flag to `decide` at first use also runs full verification. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
+Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. If consent is missing, review `joint_schema_model.py` and run the command above only if you trust it. Giving the flag to `decide`, `serve` or `pack-q4` at first use also runs full verification. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
 
 Each startup compares revision, resolved path, device, inode, size and timestamps, then hashes the exact Python bytes it executes. Changes require a new verification. To rehash all weights, rerun `verify`. Leave the same cache location in use for inference.
 
@@ -266,6 +313,26 @@ an optional image once and processes all fields jointly in input order. Look up 
 separate calls can disagree. Each `choice` can have 2–128 options. You can mix in [score and noul questions](HTTP.md#answer-types). Up to 64 questions must
 fit **together** within 4,096 tokens. These are application limits. The head splits scores by
 the actual option counts. Invalid or oversized requests fail as a whole.
+
+`joint.json` is one input with two questions and one response. Two different photos are two inputs. Send one line per photo or make two HTTP calls. An array in `state` is one structured input.
+
+### Read the probabilities
+
+For the BF16 return example, the CLI gave `0.9961891770362854` in `raw.intent.return` and `0.9962` in `answers.intent.probabilities.return`. Both `model.decide()` and HTTP also round the answers to four decimals. Use CLI `raw` for unrounded values. Remove the CLI tracking `id` before calling Python.
+
+```bash
+uv run --frozen --offline python - "$CLEF2_SRC" <<'PY'
+import json, sys
+from pathlib import Path
+from torifuda.runtime import classifier
+
+request = json.loads(Path("example.json").read_bytes())
+request.pop("id")
+with classifier(Path(sys.argv[1])) as model:
+    reply = model.decide(request)
+    print(json.dumps(reply, ensure_ascii=False))
+PY
+```
 
 ## Process one request at a time
 

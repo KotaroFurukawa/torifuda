@@ -83,7 +83,7 @@ with Client(base_url="http://127.0.0.1:8000") as client:
     print(reply.choices["team"].choice, reply.usage.input_tokens)
 ```
 
-For an image with [typesafe-sdk 0.7.6](https://pypi.org/project/typesafe-sdk/0.7.6/), pass `images` in JSON instead of using `assets`. The dummy key satisfies the SDK's constructor. This example sets a client timeout longer than the server's response deadline and disables compression and retries.
+For an image with [typesafe-sdk 0.7.6](https://pypi.org/project/typesafe-sdk/0.7.6/), pass `images` in JSON instead of using `assets`. The SDK also sends the dummy key in a request header. This example sets a client timeout longer than the server's response deadline and disables compression and retries.
 
 ```python
 import base64
@@ -103,16 +103,60 @@ with TypeSafeClient(
     print(reply.choices["color"].choice, reply.choices["color"].confidence)
 ```
 
-| Scenario | Observed behavior |
-|---|---|
-| Text and joint questions | Both synchronous Python clients accepted strings, objects and arrays, and a mix of choice, noul and score. TypeSafe's default model `jev-latest` works. |
-| Images and compression | TypeSafe sends `assets` as multipart, which gets 415. When zstd is available the default transport can trigger 400 on long or image requests. Set `compression=False`. |
-| Validation | TypeSafe sent an 11-level score. Both systemone-client and [jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) rejected it before sending. The server returns 400 for structured instructions or null choice descriptions. |
-| Timeouts and retries | The defaults are 30 seconds for systemone-client and 10 seconds for TypeSafe and jev-systemone. The latter two retry up to twice by default. A timeout can cause the same decision to run twice. In JavaScript, set `retry: { maxRetries: 0 }` to disable retries. |
+Here is the same text with `AsyncClient`. For the image example, use `AsyncTypeSafeClient` with `async with` and `await client.system_one(...)` inside an `async def`.
 
-In development tests (`49528fa`), both Python clients connected directly to BF16 and Q4. The JavaScript test used the same loopback URL as `baseURL` with a mock classifier and a replay of measured text responses. Async variants and hosted services were outside the test.
+```python
+import asyncio
+from systemone import AsyncClient, Choice
+
+async def main():
+    async with AsyncClient(base_url="http://127.0.0.1:8000", timeout=135.0) as client:
+        reply = await client.system_one(
+            state="Please refund the duplicate charge.",
+            questions={"team": Choice(instructions="Which team?", criteria={"z": "Support", "a": "Billing"})},
+        )
+        print(reply.choices["team"].choice, reply.usage.input_tokens)
+
+asyncio.run(main())
+```
+
+Use [jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) in a Node ES module (`.mjs`). Its timeout is in milliseconds.
+
+```javascript
+import { JevClient } from "jev-systemone";
+
+const client = new JevClient({
+  baseURL: "http://127.0.0.1:8000", apiKey: "unused-local-test",
+  timeout: 135000, retry: { maxRetries: 0 }
+});
+const reply = await client.systemOne({
+  state: "Please refund the duplicate charge.",
+  questions: { team: {
+    type: "choice", instructions: "Which team?", criteria: { z: "Support", a: "Billing" }
+  } }
+});
+console.log(reply.answers.team.choice, reply.usage.input_tokens);
+```
+
+### Direct connection tests
+
+We connected each client directly to BF16 and standalone Q4 on an RTX 3060 with development build `b8a1b42`, Python 3.12 and Node 24.24.0. We started with just the server URL and any required dummy key. All clients handled string, object and array `state`, mixed `choice`, `noul` and `score` questions and non-ASCII question IDs. Other versions and hosted services are untested.
+
+| SDK | Defaults that worked | Settings and limits |
+|---|---|---|
+| systemone-client 0.1.0 sync and async | Omit the model for text and joint questions. 30 seconds per HTTP operation | No `images` argument. Rejects an 11-level score before sending. No automatic retry |
+| typesafe-sdk 0.7.6 sync and async | `jev-latest`, short text and an 11-level score. Decodes level IDs as integers. 10 seconds per HTTP operation | Send PNG and JPEG via `extra_body`. Set `compression=False`. Uncompressed `assets` use multipart and get 415 |
+| jev-systemone 0.1.1 | `jev-latest`, text and joint questions. 10 seconds per `fetch` | Rejects an 11-level score before sending. `systemOne` drops `images` and can return 200 for text alone. Do not use this call for images |
+
+When zstd is available, TypeSafe defaults to compressing bodies of 1,024 bytes or more. This gives 400 for long text and images. Structured instructions and null choice descriptions also give 400. TypeSafe and JavaScript retry eligible failures up to twice. TypeSafe also checks a 30-second elapsed time limit when deciding to retry. In mock tests a timeout caused a decision to run twice. Disable retries as shown above to avoid duplicates.
+
+`joint.json` asks two questions about one input. Send separate inputs in separate calls. An array in `state` still gives one response. For the BF16 return example, the CLI gave `0.9961891770362854` in `raw.intent.return`. Both `model.decide()` and HTTP gave `0.9962` in `answers.intent.probabilities.return`. Remove the CLI `id` before posting.
 
 ## Lifecycle
+
+- If startup fails, check stderr and the exit code. Exit before `ready` means startup failed or was interrupted. Check `ss -ltn 'sport = :8000'` and look for another process loading on that port. A loading server does not yet appear as a listener. If the port is occupied, choose a free one or use `--port 0` and update the client URL.
+- For missing consent, read the model code and follow the [verification steps](README.md#prepare-the-original-bf16-release) only if you trust it. For a GPU error, run `uv run --frozen --offline torifuda doctor --runtime-only` and check visibility, capability 8.6 and at least 11 GiB free.
+- Stop with Ctrl+C or send SIGTERM to the server. Once the old process has exited and released the GPU, rerun the command at the top with the same port and wait for a new `ready`.
 
 Torifuda reserves the loopback port before loading Torch and starts listening after model
 setup and any `--warm` prefetch. Wait for the JSON `ready` line on stderr. With `--port 0`,

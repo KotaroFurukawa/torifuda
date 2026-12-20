@@ -6,6 +6,8 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 **v0.2.0（Pre-release）** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
 
+この開発ブランチでは、公開版 v0.2.0 に GPU とモデル同意の診断を追加しました。GPU の対応範囲は同じです。
+
 ## 原本を入手する前に
 
 | 項目 | 確認した構成と制約 |
@@ -17,6 +19,18 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 | 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
 
 ローカルファイルと CPU メモリを使います。判定中は選んだモデルをその場所に置いてください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
+
+### 重みを使わずに確認する
+
+まずツールと GPU を確認し、次に下の手順でソースを取得して `doctor`、ビルド、`doctor --runtime-only` まで進めてください。ここまではモデルを使いません。
+
+```bash
+cmake --version
+uv python find 3.12
+nvidia-smi --query-gpu=index,name,compute_cap,memory.free --format=csv
+```
+
+Ubuntu 22.04 の標準 CMake は 3.22 系です。3.24 以上の `cmake` を `PATH` で優先し、Python 3.12 がなければ `uv python install 3.12` で別に用意してください。OS の Python を変更する必要はありません。試験環境は Ubuntu 24.04 系、独自ビルドの Linux 7.4.0-rc2、glibc 2.39 でした。Ubuntu 22.04 で一連の手順を実測していません。
 
 ## v0.1.0 からの移行
 
@@ -41,40 +55,64 @@ Q4 で 2 時間行いました。Q4 の匿名メモリ使用量は最初と最�
 BF16（`ad0fc28`）と固定した Cloudflare の参照コードでは 5 問、BF16 と Q4（`2eff211`）では
 7 問の回答が異なりました。クライアントで通信できても判定値の一致は保証できません。
 
+[HTTP ガイド](HTTP.ja.md#直接接続を確認した範囲)には、BF16 と独立 Q4 に直接接続した systemone-client 0.1.0 と typesafe-sdk 0.7.6 の同期・非同期、jev-systemone 0.1.1 の例があります。画像は TypeSafe の JSON 送信で確認しました。停止して同じポートを使うには[運転と停止](HTTP.ja.md#運転と停止)を参照してください。
+
 ## ソースの準備
 
 次のどちらかを選びます。Torifuda 0.2.0 と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
 
 ### `torifuda.tar` を使う場合
 
-作成元の SHA-256 と収録コミットを `sha256sum torifuda.tar` と `git get-tar-commit-id < torifuda.tar` で照合します。Git ホストの自動生成アーカイブでは `STRATA_REVISION` が欠けます。空の作業先で `tar -xkf torifuda.tar` を実行し、`cd ./torifuda-0.2.0` で **`torifuda-0.2.0/`** に移動してください。
-
-Strata のソースは同梱していません。隣に固定版の Strata を新しく用意する場合は、展開した Torifuda のディレクトリから次を実行します。成功したら[構築手順](#torifuda-を構築する)へ進んでください。
+空の作業先に配布元の `torifuda.tar` だけを置き、同じ版の SHA-256 を `TORIFUDA_SHA256`、完全なコミット ID を `TORIFUDA_COMMIT` に設定して Bash で実行します。Git ホストの自動生成アーカイブには `STRATA_REVISION` がありません。
 
 ```bash
 (
   set -euo pipefail
-  mkdir ../Strata
-  git clone --no-checkout https://github.com/Niko1221/Strata.git ../Strata
-  git -C ../Strata checkout --detach "$(cat STRATA_REVISION)"
+  printf '%s  torifuda.tar\n' "${TORIFUDA_SHA256:?}" | sha256sum -c -
+  test "$(git get-tar-commit-id < torifuda.tar)" = "${TORIFUDA_COMMIT:?}"
+  test ! -e torifuda-0.2.0 && test ! -L torifuda-0.2.0 || exit 1
+  mkdir Strata
+  tar -xkf torifuda.tar
+  pin=$(cat torifuda-0.2.0/STRATA_REVISION)
+  test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
+  git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
+  git -C Strata checkout --detach "$pin"
+  test "$(git -C Strata rev-parse HEAD)" = "$pin" || { echo 'Wrong Strata commit' >&2; exit 1; }
+  test "$(git -C Strata rev-parse 'HEAD^{tree}')" = 48adcb9b3df1beb459c23b6779a2b9e830115020 || {
+    echo 'Wrong Strata tree' >&2
+    exit 1
+  }
+  echo 'Torifuda + Strata OK'
 )
 ```
 
+`Torifuda + Strata OK` が出たら `cd ./torifuda-0.2.0` で **`torifuda-0.2.0/`** に移動し、[構築](#torifuda-を構築する)へ進みます。
+
 ### Git から取得する場合
 
-`TORIFUDA_REPO` に Torifuda の Git リポジトリの URL またはパスを、`TORIFUDA_COMMIT` に配布元が示す v0.2.0 の完全なコミット ID を設定します。空の作業先で新しい Bash から実行します。信頼できる取得元を使ってください。通常の ZIP では必要な Git の参照が欠けます。
+`TORIFUDA_REPO` に Torifuda の Git リポジトリの URL またはパスを、`TORIFUDA_COMMIT` に使用する版の完全なコミット ID を設定します。空の作業先で新しい Bash から実行します。信頼できる取得元を使ってください。通常の ZIP では必要な Git の参照が欠けます。
 
 ```bash
-set -euo pipefail
-git clone --no-checkout "$TORIFUDA_REPO" torifuda
-cd ./torifuda
-git checkout --detach "${TORIFUDA_COMMIT:?}"
-test "$(git rev-parse HEAD)" = "$TORIFUDA_COMMIT"
-git submodule update --init --recursive
-git submodule status -- third_party/strata
-git rev-parse HEAD:third_party/strata
-git -C third_party/strata rev-parse HEAD 'HEAD^{tree}'
+(
+  set -euo pipefail
+  mkdir torifuda
+  git clone --no-checkout "${TORIFUDA_REPO:?}" torifuda
+  cd ./torifuda
+  git checkout --detach "${TORIFUDA_COMMIT:?}"
+  test "$(git rev-parse HEAD)" = "$TORIFUDA_COMMIT"
+  pin=$(git rev-parse HEAD:third_party/strata)
+  test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
+  git submodule update --init --recursive
+  test "$(git -C third_party/strata rev-parse HEAD)" = "$pin" || { echo 'Wrong Strata commit' >&2; exit 1; }
+  test "$(git -C third_party/strata rev-parse 'HEAD^{tree}')" = 48adcb9b3df1beb459c23b6779a2b9e830115020 || {
+    echo 'Wrong Strata tree' >&2
+    exit 1
+  }
+  echo 'Torifuda + Strata OK'
+)
 ```
+
+`Torifuda + Strata OK` が出たら `cd ./torifuda` で移動します。どちらの取得方法でも、照合に失敗したらビルドを止めてください。必要な変更は保存し、取得元と版を確認して新しい空の作業先でやり直します。
 
 通常の clone 後や版の切替後は、手元の変更を退避し、作業ツリーがきれいな状態で `git submodule update --init --recursive` を実行します。`--remote` は付けません。
 
@@ -94,9 +132,18 @@ export CUDACXX="$CUDAToolkit_ROOT/bin/nvcc"
 Torifuda 直下で実行します。初回の同期には依存先への接続が必要です。`doctor` の JSON で `build_errors`（構築ツール）と `runtime_errors`（CPU・Torch・GPU と Runtime）を確認します。原本の保存先の空きは別に確認してください。
 
 ```bash
-uv sync --locked
+uv sync --locked --python 3.12
 uv run --frozen --offline torifuda doctor
 ```
+
+`errors` が空の配列なら構築に進めます。`doctor` の JSON は標準出力、診断や起動通知は標準エラーに出ます。
+
+| `runtime_errors` の内容 | 次の操作 |
+|---|---|
+| 可視 GPU が 0 枚 | NVIDIA ドライバー、GPU へのアクセス権、`CUDA_VISIBLE_DEVICES` を確認します。 |
+| 複数枚 | 対象の番号が 0 なら `export CUDA_VISIBLE_DEVICES=0` を設定してから新しいプロセスで再確認します。 |
+| 未対応の計算能力 | 計算能力 8.6 の GPU を選びます。8.9 などは対象外です。 |
+| 空き VRAM 不足 | 自分の GPU 作業の終了を待ち、11 GiB 以上の空きを確保して再試行します。 |
 
 **Git の submodule を使う場合**は `uv run --frozen --offline torifuda build` を実行します。
 
@@ -187,7 +234,7 @@ for name, pin in json.load(open("src/torifuda/pins.json"))["files"].items():
 uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-code
 ```
 
-成功時は `"verified": 50` と `"trust_model_code": true` が含まれます。`--trust-model-code` を外して検証すると、過去の同意も含めて未同意の状態になります。初回の `decide` にこのオプションを付けても全件検証します。原本と検証記録（`$XDG_CACHE_HOME/torifuda` または `~/.cache/torifuda`）は信頼できるローカルストレージに置き、記録は原本の外に保存してください。使用中の原本は変更しないでください。
+成功時は `"verified": 50` と `"trust_model_code": true` が含まれます。`--trust-model-code` を外して検証すると、過去の同意も含めて未同意の状態になります。同意不足なら `joint_schema_model.py` を確認し、信頼できる場合にだけ上のコマンドを実行してください。検証記録がまだない場合は `decide`、`serve`、`pack-q4` でもこのオプションを付けると全件検証します。原本と検証記録（`$XDG_CACHE_HOME/torifuda` または `~/.cache/torifuda`）は信頼できるローカルストレージに置き、記録は原本の外に保存してください。使用中の原本は変更しないでください。
 
 毎起動時に版、実パス、デバイス、inode、サイズと時刻を照合し、実行する Python のバイト列を再度ハッシュします。差があれば再検証が必要です。原本全体のハッシュを取り直すには `verify` を再実行します。判定時も同じキャッシュの保存先を使ってください。
 
@@ -263,6 +310,26 @@ uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file joint.jso
 設問 ID、他の設問、並び順も文脈に入るため、単問での回答と異なることがあります。
 ヘッドは設問ごとに実際の候補数でスコアを分けます。`choice` は各 2〜128 択で、[score と noul](HTTP.ja.md#回答の種類) も含めて 1〜64 問、
 **全体で** 4,096 トークンです。不正な設問や上限超過があれば入力全体を拒否します。
+
+`joint.json` は 1 入力・2 問・1 応答です。別の画像が 2 枚なら 2 入力です。画像ごとに 1 行ずつ送るか、HTTP を 2 回呼びます。`state` の配列は 1 件の構造化データです。
+
+### 確率を読み取る
+
+返品例の BF16 では、CLI の `raw.intent.return` は `0.9961891770362854`、`answers.intent.probabilities.return` は `0.9962` でした。`model.decide()` と HTTP も回答を小数 4 桁に丸めます。丸め前の値が必要なら CLI の `raw` を使います。Python では CLI 用の `id` を外して渡します。
+
+```bash
+uv run --frozen --offline python - "$CLEF2_SRC" <<'PY'
+import json, sys
+from pathlib import Path
+from torifuda.runtime import classifier
+
+request = json.loads(Path("example.json").read_bytes())
+request.pop("id")
+with classifier(Path(sys.argv[1])) as model:
+    reply = model.decide(request)
+    print(json.dumps(reply, ensure_ascii=False))
+PY
+```
 
 ## 連続して 1 件ずつ処理する
 

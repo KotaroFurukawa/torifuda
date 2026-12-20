@@ -82,7 +82,7 @@ with Client(base_url="http://127.0.0.1:8000") as client:
     print(reply.choices["team"].choice, reply.usage.input_tokens)
 ```
 
-[typesafe-sdk 0.7.6](https://pypi.org/project/typesafe-sdk/0.7.6/) で画像を送る場合は、`assets` の代わりに JSON の `images` を指定します。ダミーのキーは SDK の初期化にだけ必要です。ここでは待ち時間をサーバーの応答期限より長くし、再送と圧縮を無効にしています。
+[typesafe-sdk 0.7.6](https://pypi.org/project/typesafe-sdk/0.7.6/) で画像を送る場合は、`assets` の代わりに JSON の `images` を指定します。SDK はダミーのキーを要求ヘッダーにも送ります。ここでは待ち時間をサーバーの応答期限より長くし、再送と圧縮を無効にしています。
 
 ```python
 import base64
@@ -102,16 +102,60 @@ with TypeSafeClient(
     print(reply.choices["color"].choice, reply.choices["color"].confidence)
 ```
 
-| 試した条件 | 結果と注意点 |
-|---|---|
-| 文章と複数問 | 上記 2 つの同期クライアントで、文字列・オブジェクト・配列、choice・noul・score の混在を確認しました。TypeSafe の既定モデル `jev-latest` も使えます。 |
-| 画像・圧縮 | TypeSafe の `assets` は multipart になり 415 です。zstd が使える環境では長い本文や画像の既定送信が 400 になるため、`compression=False` を指定します。 |
-| 入力検査 | 11 段階の score は TypeSafe で送信でき、systemone-client と [jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) では送信前に拒否されました。構造化した指示や null の候補説明はサーバーが 400 を返します。 |
-| 待ち・再送 | 既定の待ち時間は systemone-client が 30 秒、TypeSafe と jev-systemone が 10 秒です。後者 2 つは既定で最大 2 回再送し、時間切れ後に同じ判定を 2 回実行することがあります。JavaScript では `retry: { maxRetries: 0 }` で抑止できます。 |
+同期例と同じ文章を `AsyncClient` から送る例です。画像例は `AsyncTypeSafeClient` を使い、`async def` の中で `async with` と `await client.system_one(...)` に替えます。
 
-開発時の接続試験（`49528fa`）では Python の 2 実装は BF16・Q4 に直接接続しました。JavaScript 版は `baseURL` に同じループバック URL を指定し、模擬判定と実測結果の再生で文章の送受信を確認しました。非同期版や外部サービスは試していません。
+```python
+import asyncio
+from systemone import AsyncClient, Choice
+
+async def main():
+    async with AsyncClient(base_url="http://127.0.0.1:8000", timeout=135.0) as client:
+        reply = await client.system_one(
+            state="Please refund the duplicate charge.",
+            questions={"team": Choice(instructions="Which team?", criteria={"z": "Support", "a": "Billing"})},
+        )
+        print(reply.choices["team"].choice, reply.usage.input_tokens)
+
+asyncio.run(main())
+```
+
+[jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) は Node の ES モジュール（`.mjs`）から呼べます。待ち時間の単位はミリ秒です。
+
+```javascript
+import { JevClient } from "jev-systemone";
+
+const client = new JevClient({
+  baseURL: "http://127.0.0.1:8000", apiKey: "unused-local-test",
+  timeout: 135000, retry: { maxRetries: 0 }
+});
+const reply = await client.systemOne({
+  state: "Please refund the duplicate charge.",
+  questions: { team: {
+    type: "choice", instructions: "Which team?", criteria: { z: "Support", a: "Billing" }
+  } }
+});
+console.log(reply.answers.team.choice, reply.usage.input_tokens);
+```
+
+### 直接接続を確認した範囲
+
+開発版 `b8a1b42` で RTX 3060 の BF16 と独立 Q4 にそれぞれ直接接続しました。Python 3.12、Node 24.24.0 を使用し、接続先と必要なダミーキーだけを指定する条件から試しました。全クライアントで文字列・オブジェクト・配列の `state`、`choice`・`noul`・`score` の混在、非 ASCII の設問 ID が通りました。他の版や外部サービスは未確認です。
+
+| SDK | 既定のまま使える範囲 | 追加設定と制限 |
+|---|---|---|
+| systemone-client 0.1.0 同期・非同期 | モデル省略で文章と複数問。待ち時間は HTTP 操作ごとに 30 秒 | `images` 引数はなく、11 段階 score は送信前に拒否。自動再送なし |
+| typesafe-sdk 0.7.6 同期・非同期 | `jev-latest`、短文、11 段階 score。段階 ID は復号時に整数。HTTP 操作ごとに 10 秒 | PNG・JPEG は `extra_body` で送信。`compression=False` を推奨。非圧縮の `assets` は multipart で 415 |
+| jev-systemone 0.1.1 | `jev-latest`、文章と複数問。`fetch` ごとに 10 秒 | 11 段階 score は送信前に拒否。`systemOne` に `images` を渡しても送信されず、文章だけで 200 になるため画像には使えません |
+
+TypeSafe は zstd が使えると既定で 1,024 バイト以上の本文を圧縮し、長文や画像が 400 になります。構造化した指示や null の候補説明も 400 です。TypeSafe と JavaScript は対象エラーで最大 2 回再送します。TypeSafe は再送判断に 30 秒の経過時間も使います。模擬試験では時間切れ後に同じ判定が 2 回走りました。重複を避けるには上の例のように再送を無効にしてください。
+
+`joint.json` は 1 入力に対する 2 問です。別々の入力は 1 件ずつ送ります。配列型の `state` でも応答は 1 件です。返品例の BF16 では CLI の `raw.intent.return` が `0.9961891770362854`、`model.decide()` と HTTP の `answers.intent.probabilities.return` が `0.9962` です。HTTP に送る前に CLI 用の `id` を外してください。
 
 ## 運転と停止
+
+- 起動に失敗したら、標準エラーと終了コードを確認します。`ready` より前の終了は起動失敗または起動中止です。`ss -ltn 'sport = :8000'` で待受を確認し、同じポートで読込中のプロセスがないかも確認します。読込中はまだ待受に出ません。競合時は別の空きポートか `--port 0` を使い、クライアントの URL も合わせます。
+- 同意のエラーならモデルコードを読み、信頼できる場合だけ [検証手順](README.ja.md#bf16-原本の用意)を実行します。GPU のエラーなら `uv run --frozen --offline torifuda doctor --runtime-only` で可視枚数、計算能力 8.6、空き 11 GiB 以上を確認してください。
+- 停止には Ctrl+C または対象プロセスへの SIGTERM を使います。旧プロセスの終了と GPU の解放を確認したら、冒頭の起動コマンドを同じ番号で再実行し、新しい `ready` を待ちます。
 
 Torch を読み込む前にループバックのポートを確保し、モデルの準備と任意の `--warm` による先読みを
 終えてから待ち受けます。標準エラーの JSON に `ready` が出るまで待ってください。`--port 0` では
