@@ -4,27 +4,52 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 English · [日本語](README.ja.md)
 
-**Development branch after 0.1.0.** Supply text or structured data, one or more questions and optionally one still image. Torifuda selects one answer per question and returns each option’s probability. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
+**v0.2.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
 ## Before downloading weights
 
 | Requirement | Tested configuration and limits |
 |---|---|
 | System | Linux x86-64 with AVX2 and FMA. Tested on a Xeon Silver 4108 with AVX-512. About 93 GiB of RAM on the test machine. Minimum RAM is unknown. |
-| GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup checks for 11 GiB free as a precaution. Leave the GPU idle. |
+| GPU | One visible sm_86 GPU. Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. Other sm_86 GPUs are untested. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
 | Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. No Q8 weights, video, multiple images, batching or text generation. |
 
 The classifier uses local files and CPU memory. Keep the selected model directory available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
 
+## Upgrade from v0.1.0
+
+You can keep single questions and the same BF16 source. New options include structured input,
+joint questions, `score`, `noul`, an explicitly started [HTTP server on 127.0.0.1](HTTP.md)
+and Q4 weights. CPU selection defaults to automatic. Check thresholds on real combinations
+of questions because even their order can change an answer.
+
+1. Stop the old process. Keep your weights and local changes. Get 0.2.0 in a separate directory as shown below.
+2. Run `uv sync --locked` and `doctor`, then rebuild the native libraries for your source layout.
+   The original `build/native.json` and shared libraries are incompatible.
+3. Check `doctor --runtime-only` and repeat the `verify` step below on the same trusted files.
+   Start a new process with the return example. Q4 still requires 11 GiB free at startup.
+4. Review [input errors](#process-one-request-at-a-time). A local image over 10 MiB now gives
+   `image_too_large` in place of `invalid_image_file`. Certain malformed `--file` inputs fail
+   before model setup. Handle exit before `ready`.
+
+### Development test scope
+
+On the RTX 3060 above, development build `49528fa` served a fixed HTTP sequence for eight
+hours in BF16 and two hours in Q4. Median idle anonymous memory in Q4 increased by about
+0.99 MiB between the first and last ten cycles. The long-term limit is unknown.
+In a separate comparison with joint questions on 88 appliance cases, BF16 (`ad0fc28`)
+differed from the pinned Cloudflare reference on 5 of 1,590 answers and from Q4 (`2eff211`)
+on 7. Client compatibility does not guarantee identical predictions.
+
 ## Get the source
 
-Choose one route. If you already have this development revision of Torifuda and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
+Choose one route. If you already have Torifuda 0.2.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
 
 ### From `torifuda.tar`
 
-Check the SHA-256 and commit against the archive creator's record. This development archive uses the same directory name as the initial release. Its checksum will differ. In a directory where `torifuda-0.1.0` does not already exist, run `tar -xkf torifuda.tar`. All files, including `STRATA_REVISION`, go into **`torifuda-0.1.0/`**. Run `cd ./torifuda-0.1.0` to enter it.
+Compare `sha256sum torifuda.tar` and `git get-tar-commit-id < torifuda.tar` with the distributor's SHA-256 and commit. Automatically generated source archives lack `STRATA_REVISION`. Run `tar -xkf torifuda.tar` in an empty directory and `cd ./torifuda-0.2.0` to enter **`torifuda-0.2.0/`**.
 
 The archive omits the Strata sources. To get the pinned revision in a new sibling directory, run the following from the extracted Torifuda directory. Continue to [Build Torifuda](#build-torifuda) once the checkout succeeds.
 
@@ -39,11 +64,15 @@ The archive omits the Strata sources. To get the pinned revision in a new siblin
 
 ### From Git
 
-Set `TORIFUDA_REPO` to the URL or path of your Torifuda Git repository. Run from a fresh directory in Bash. Use a trusted checkout. A plain ZIP lacks the Git reference needed for this build.
+Set `TORIFUDA_REPO` to the URL or path of your Torifuda Git repository. Set `TORIFUDA_COMMIT` to the full v0.2.0 commit ID from the distributor. Run in a new Bash shell in an empty directory. Use a trusted checkout. A plain ZIP lacks the Git reference needed for this build.
 
 ```bash
-git clone --recurse-submodules "$TORIFUDA_REPO" torifuda
+set -euo pipefail
+git clone --no-checkout "$TORIFUDA_REPO" torifuda
 cd ./torifuda
+git checkout --detach "${TORIFUDA_COMMIT:?}"
+test "$(git rev-parse HEAD)" = "$TORIFUDA_COMMIT"
+git submodule update --init --recursive
 git submodule status -- third_party/strata
 git rev-parse HEAD:third_party/strata
 git -C third_party/strata rev-parse HEAD 'HEAD^{tree}'
@@ -103,7 +132,7 @@ uv run --frozen --offline python tests/isa_smoke.py --cpu-isa avx2
 uv run --frozen --offline torifuda decide --cpu-isa avx2 --source "$CLEF2_SRC" --file example.json
 ```
 
-Run the last example after BF16 verification. For Q4, use `--format q4 --source "$CLEF2_Q4"`. Both CPU paths stage rows. Both also handle a share of eligible BF16 projections up to 768 input tokens, using the GPU reduction order. Q4 projections run on the GPU. The converter uses PyTorch and CUDA independently of the native build. CPU selection applies to Torifuda’s own native code. Third-party libraries manage their own instruction dispatch. Forced AVX2 on a machine with AVX-512 leaves hardware without AVX-512 untested.
+The first two commands check AVX2 startup, transfers and projections. Run the last example after BF16 verification. For Q4, use `--format q4 --source "$CLEF2_Q4"`. Both CPU paths stage rows. Both also handle a share of eligible BF16 projections up to 768 input tokens, using the GPU reduction order. Q4 projections run on the GPU. The converter uses PyTorch and CUDA independently of the native build. CPU selection applies to Torifuda’s own native code. Third-party libraries manage their own instruction dispatch. Forced AVX2 on a machine with AVX-512 leaves hardware without AVX-512 untested.
 
 ### Create a source archive from Git
 
@@ -113,7 +142,7 @@ Run this in a synced Torifuda clone with a new output path. The helper packages 
 (
   set -euo pipefail
   uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
-  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.1.0/STRATA_REVISION)
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.2.0/STRATA_REVISION)
 )
 ```
 

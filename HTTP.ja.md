@@ -1,5 +1,9 @@
 # ローカル SystemOne API
 
+**Torifuda v0.2.0（Pre-release）** は 127.0.0.1 だけで待ち受けます。既定は BF16 と CPU 自動選択です。
+検証済み Q4 では下の起動例の `--source "$CLEF2_SRC"` を `--format q4 --source "$CLEF2_Q4"` に替えます。
+CPU を指定するには起動時に `--cpu-isa avx2` または `--cpu-isa avx512` を加えます。変更時は再起動してください。
+
 [構築と検証](README.ja.md)を済ませ、専用 GPU で 1 プロセスだけ起動します。
 
 ```bash
@@ -40,9 +44,9 @@ PY
 | 項目 | 受け付ける内容と応答 |
 |---|---|
 | model | 既定は `Cloudflare/clef-2`。HTTP では `jev-latest` と `openjev-latest` も別名として受け取り、その名を返します。同じ固定モデルを使い、取得や切替は行いません。 |
-| state, questions | 文字列・オブジェクト・配列のいずれかと、名前付き設問 1〜64 問。choice は文字列候補 2〜128 個です。[joint.json](joint.json) を送れます。上限は CLI と共通です。 |
+| state, questions | 文字列・オブジェクト・配列のいずれかと、名前付き設問 1〜64 問。choice は文字列候補 2〜128 個です。[joint.json](joint.json) を送れます。画像を含む合計は 4,096 トークン以内です。 |
 | images | 省略、空配列、PNG/JPEG データ URL 1 個の配列。パス、外部 URL、動画は開きません。 |
-| answers | 設問 ID ごとに丸め前確率が最大の選択肢を返します。confidence はその確率で、各候補の確率とともに小数 4 桁に丸めます。エントロピーは使いません。 |
+| answers | 設問 ID ごとに返します。`choice` では丸め前確率が最大の選択肢を返します。confidence はその確率で、各候補の確率とともに小数 4 桁に丸めます。エントロピーは使いません。 |
 | usage | 画像分を 1 回数えた総入力と出力 0。画像の内数は CLI と Python で取得できます。HTTP には時間や丸め前の値を含めません。 |
 
 例として `{}` なら HTTP 400 と `{"error":"invalid_request"}` を返します。CLI の追跡用 `id` や
@@ -105,7 +109,7 @@ with TypeSafeClient(
 | 入力検査 | 11 段階の score は TypeSafe で送信でき、systemone-client と [jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) では送信前に拒否されました。構造化した指示や null の候補説明はサーバーが 400 を返します。 |
 | 待ち・再送 | 既定の待ち時間は systemone-client が 30 秒、TypeSafe と jev-systemone が 10 秒です。後者 2 つは既定で最大 2 回再送し、時間切れ後に同じ判定を 2 回実行することがあります。JavaScript では `retry: { maxRetries: 0 }` で抑止できます。 |
 
-Python の 2 実装は BF16・Q4 に直接接続しました。JavaScript 版は `baseURL` に同じループバック URL を指定し、模擬判定と実測結果の再生で文章の送受信を確認しました。非同期版や外部サービスは試していません。
+開発時の接続試験（`49528fa`）では Python の 2 実装は BF16・Q4 に直接接続しました。JavaScript 版は `baseURL` に同じループバック URL を指定し、模擬判定と実測結果の再生で文章の送受信を確認しました。非同期版や外部サービスは試していません。
 
 ## 運転と停止
 

@@ -4,27 +4,50 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 [English](README.md) · 日本語
 
-**0.1.0 公開後の開発版です。** 文章または構造化データと設問を渡すと、設問ごとに一つの答えと候補別の確率を返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
+**v0.2.0（Pre-release）** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
 
 ## 原本を入手する前に
 
 | 項目 | 確認した構成と制約 |
 |---|---|
 | ホスト | AVX2・FMA 対応の Linux x86-64。試験機は AVX-512 搭載の Xeon Silver 4108。試験機の RAM は約 93 GiB。最低容量は未確定です。 |
-| GPU | 可視の sm_86 を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB の空きが必要です。他の GPU 利用は止めておきます。 |
+| GPU | 可視の sm_86 を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB 以上の空きが必要です。他の sm_86 GPU での動作は未確認です。他の GPU 利用は止めておきます。 |
 | ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
 | 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
 | 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
 
 ローカルファイルと CPU メモリを使います。判定中は選んだモデルをその場所に置いてください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
 
+## v0.1.0 からの移行
+
+従来の単問と BF16 原本を引き続き使えます。複数問と構造化した入力、`score` と `noul`、
+明示起動する [127.0.0.1 限定の HTTP サーバー](HTTP.ja.md)、選択式 Q4 を追加しました。
+CPU は自動選択が既定です。複数問は設問順でも結果が変わり得るため、実際の組合せで閾値を確認してください。
+
+1. 旧プロセスを停止します。原本と手元の変更を保管し、下の手順で別の場所に 0.2.0 を用意します。
+2. `uv sync --locked` と `doctor` を実行し、取得方法に合わせてネイティブライブラリを再構築します。
+   初版の `build/native.json` と共有ライブラリは引き継げません。
+3. `doctor --runtime-only` を確認し、信頼する同じ原本に対して下記の `verify` を再実行します。
+   新しいプロセスで返品の例から始めてください。Q4 に切り替える場合も起動時に 11 GiB の空きが必要です。
+4. [入力エラーの扱い](#連続して-1-件ずつ処理する)を確認します。例えば 10 MiB 超の画像ファイルは
+   `invalid_image_file` から `image_too_large` に変わりました。`--file` の形式不備では
+   モデル準備より先に失敗する場合があります。`ready` が来る前の終了も処理してください。
+
+### 開発中の確認範囲
+
+上記の RTX 3060 で開発版 `49528fa` を使い、固定入力の HTTP 連続運転を BF16 で 8 時間、
+Q4 で 2 時間行いました。Q4 の匿名メモリ使用量は最初と最後の各 10 周の中央値で約 0.99 MiB 増え、
+長期の上限は未確認です。別の開発版で家電 88 件を一括判定したとき、1,590 問中、
+BF16（`ad0fc28`）と固定した Cloudflare の参照コードでは 5 問、BF16 と Q4（`2eff211`）では
+7 問の回答が異なりました。クライアントで通信できても判定値の一致は保証できません。
+
 ## ソースの準備
 
-次のどちらかを選びます。この開発版の Torifuda と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
+次のどちらかを選びます。Torifuda 0.2.0 と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
 
 ### `torifuda.tar` を使う場合
 
-作成元の SHA-256 とコミットを照合します。開発版は公開初版と同じディレクトリ名を使います。初版のハッシュを流用しないでください。`torifuda-0.1.0` がまだ存在しない場所で `tar -xkf torifuda.tar` を実行すると、`STRATA_REVISION` を含むすべてのファイルが **`torifuda-0.1.0/`** に入ります。`cd ./torifuda-0.1.0` で移動してください。
+作成元の SHA-256 と収録コミットを `sha256sum torifuda.tar` と `git get-tar-commit-id < torifuda.tar` で照合します。Git ホストの自動生成アーカイブでは `STRATA_REVISION` が欠けます。空の作業先で `tar -xkf torifuda.tar` を実行し、`cd ./torifuda-0.2.0` で **`torifuda-0.2.0/`** に移動してください。
 
 Strata のソースは同梱していません。隣に固定版の Strata を新しく用意する場合は、展開した Torifuda のディレクトリから次を実行します。成功したら[構築手順](#torifuda-を構築する)へ進んでください。
 
@@ -39,11 +62,15 @@ Strata のソースは同梱していません。隣に固定版の Strata を�
 
 ### Git から取得する場合
 
-`TORIFUDA_REPO` に Torifuda の Git リポジトリの URL またはパスを設定し、空の作業先で Bash から実行します。信頼できる取得元を使ってください。通常の ZIP では必要な Git の参照が欠けます。
+`TORIFUDA_REPO` に Torifuda の Git リポジトリの URL またはパスを、`TORIFUDA_COMMIT` に配布元が示す v0.2.0 の完全なコミット ID を設定します。空の作業先で新しい Bash から実行します。信頼できる取得元を使ってください。通常の ZIP では必要な Git の参照が欠けます。
 
 ```bash
-git clone --recurse-submodules "$TORIFUDA_REPO" torifuda
+set -euo pipefail
+git clone --no-checkout "$TORIFUDA_REPO" torifuda
 cd ./torifuda
+git checkout --detach "${TORIFUDA_COMMIT:?}"
+test "$(git rev-parse HEAD)" = "$TORIFUDA_COMMIT"
+git submodule update --init --recursive
 git submodule status -- third_party/strata
 git rev-parse HEAD:third_party/strata
 git -C third_party/strata rev-parse HEAD 'HEAD^{tree}'
@@ -103,7 +130,7 @@ uv run --frozen --offline python tests/isa_smoke.py --cpu-isa avx2
 uv run --frozen --offline torifuda decide --cpu-isa avx2 --source "$CLEF2_SRC" --file example.json
 ```
 
-最後の例は BF16 を検証してから実行してください。Q4 の場合は `--format q4 --source "$CLEF2_Q4"` を使います。どちらの CPU 経路も転送準備と、入力が 768 トークン以下の BF16 で条件を満たす一部の射影を担当します。積和と加算は GPU の順序に揃えています。Q4 の射影は GPU が行います。変換は PyTorch と CUDA を使い、ネイティブビルドに依存しません。CPU の指定が効くのは Torifuda 自身のネイティブコードです。依存ライブラリは各自で命令を選びます。AVX-512 搭載機で AVX2 を強制する試験を行い、AVX-512 非搭載機の実機確認は残っています。
+最初の 2 行で AVX2 の起動と転送・射影を確認できます。最後の例は BF16 を検証してから実行してください。Q4 の場合は `--format q4 --source "$CLEF2_Q4"` を使います。どちらの CPU 経路も転送準備と、入力が 768 トークン以下の BF16 で条件を満たす一部の射影を担当します。積和と加算は GPU の順序に揃えています。Q4 の射影は GPU が行います。変換は PyTorch と CUDA を使い、ネイティブビルドに依存しません。CPU の指定が効くのは Torifuda 自身のネイティブコードです。依存ライブラリは各自で命令を選びます。AVX-512 搭載機で AVX2 を強制する試験を行い、AVX-512 非搭載機の実機確認は残っています。
 
 ### Git からソースアーカイブを作る
 
@@ -113,7 +140,7 @@ uv run --frozen --offline torifuda decide --cpu-isa avx2 --source "$CLEF2_SRC" -
 (
   set -euo pipefail
   uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
-  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.1.0/STRATA_REVISION)
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.2.0/STRATA_REVISION)
 )
 ```
 

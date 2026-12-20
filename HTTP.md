@@ -1,5 +1,9 @@
 # Local SystemOne API
 
+**Torifuda v0.2.0 (Pre-release)** listens only on 127.0.0.1. It defaults to BF16 and automatic CPU selection.
+For a verified Q4 pack replace `--source "$CLEF2_SRC"` below with `--format q4 --source "$CLEF2_Q4"`.
+To choose a CPU path add `--cpu-isa avx2` or `--cpu-isa avx512` at startup. Restart to change either setting.
+
 After the [build and verification](README.md), start one process on a dedicated GPU.
 
 ```bash
@@ -40,9 +44,9 @@ of [Cloudflare](https://huggingface.co/Cloudflare/clef-2/blob/0fe0dd34811ce74027
 | Field | Accepted or returned |
 |---|---|
 | model | Defaults to `Cloudflare/clef-2`. HTTP also echoes `jev-latest` and `openjev-latest` as aliases of this same fixed local model. No downloading or switching. |
-| state, questions | String, object or array and 1–64 named questions. Each choice has 2–128 string criteria. Try [joint.json](joint.json). Same limits as the CLI. |
+| state, questions | String, object or array and 1–64 named questions. Each choice has 2–128 string criteria. Try [joint.json](joint.json). The full request including the image must fit in 4,096 tokens. |
 | images | Omit, send an empty array or send one PNG/JPEG data URL in an array. No paths, remote URLs or video. |
-| answers | Keyed by question ID. Choice is the maximum unrounded probability. Confidence is that probability, with both confidence and distribution rounded to four decimals. No entropy calculation. |
+| answers | Keyed by question ID. For `choice`, the ID with the highest unrounded probability wins. Confidence is that probability, with both confidence and distribution rounded to four decimals. No entropy calculation. |
 | usage | Total input including image tokens counted once, zero output tokens. CLI and Python also break out image tokens. No timings or raw probabilities over HTTP. |
 
 An invalid request such as `{}` returns HTTP 400 and `{"error":"invalid_request"}`. CLI tracking
@@ -106,7 +110,7 @@ with TypeSafeClient(
 | Validation | TypeSafe sent an 11-level score. Both systemone-client and [jev-systemone 0.1.1](https://www.npmjs.com/package/jev-systemone/v/0.1.1) rejected it before sending. The server returns 400 for structured instructions or null choice descriptions. |
 | Timeouts and retries | The defaults are 30 seconds for systemone-client and 10 seconds for TypeSafe and jev-systemone. The latter two retry up to twice by default. A timeout can cause the same decision to run twice. In JavaScript, set `retry: { maxRetries: 0 }` to disable retries. |
 
-Both Python clients connected directly to BF16 and Q4. The JavaScript test used the same loopback URL as `baseURL` with a mock classifier and a replay of measured text responses. Async variants and hosted services were outside the test.
+In development tests (`49528fa`), both Python clients connected directly to BF16 and Q4. The JavaScript test used the same loopback URL as `baseURL` with a mock classifier and a replay of measured text responses. Async variants and hosted services were outside the test.
 
 ## Lifecycle
 

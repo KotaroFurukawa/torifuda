@@ -1,4 +1,4 @@
-# Third-party notices
+# Third-party notices for Torifuda 0.2.0
 
 KotaroFurukawa licenses Torifuda's original code, documentation and examples
 under the [MIT License](LICENSE). The distribution also contains the Qwen4
@@ -7,14 +7,18 @@ metadata lists both licenses because they cover different parts.
 
 Torifuda grew out of a local Clef-2 implementation developed alongside Strata.
 The native bridge, CPU and GPU computation, weight loading, caching, image
-processing and classifier were adapted for one BF16 request at a time.
+processing and classifier handle one request at a time. Version 0.2.0 adds
+joint questions, a local SystemOne endpoint and optional conversion and
+inference with Q4 expert weights. BF16 remains the default. Neither the
+original model nor a converted pack is included.
 Torifuda builds against a separate, unmodified Strata checkout.
 
 ## Strata
 
 Torifuda uses [Strata](https://github.com/Niko1221/Strata) as a build dependency
 for its Qwen4 kernels. The Git entry at `third_party/strata` pins the source
-revision. The following notice comes from Strata's [LICENSE](https://github.com/Niko1221/Strata/blob/7db50583baa0cb355bcb156cd51651260c771546/LICENSE).
+revision. The source tar records that commit in `STRATA_REVISION` and
+excludes the Strata sources. The following notice comes from Strata's [LICENSE](https://github.com/Niko1221/Strata/blob/7db50583baa0cb355bcb156cd51651260c771546/LICENSE).
 
 ```text
 MIT License
