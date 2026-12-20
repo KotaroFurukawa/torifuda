@@ -553,8 +553,10 @@ class VerificationTests(unittest.TestCase):
 
     def test_consent_and_same_bytes(self):
         verify.verify(self.root)
-        with self.assertRaisesRegex(SetupError, "trust-model-code"):
+        with self.assertRaisesRegex(SetupError, "trust-model-code") as denied:
             verify.authorize(self.root)
+        for step in ("Review joint_schema_model.py", "verify", "decide", "serve", "pack-q4"):
+            self.assertIn(step, str(denied.exception))
         self.assertEqual(verify.authorize(self.root, True), self.root)
         self.assertEqual(verify.authorize(self.root), self.root)
         self.file.with_suffix(".pyc").write_bytes(b"not code")
@@ -661,13 +663,34 @@ class EnvironmentTests(unittest.TestCase):
                 build.load("avx512")
             load.assert_not_called()
 
-    def test_missing_unsupported_or_full_gpu(self):
-        cuda = Mock()
-        torch = SimpleNamespace(cuda=cuda, __version__="2.7.1+cu126")
-        self.enterContext(patch("torifuda.cuda.runtime"))
-        for count, arch, free in ((0, (8, 6), 12), (1, (8, 0), 12), (1, (8, 6), 10)):
+    @patch("torifuda.cuda.runtime")
+    def test_gpu_visibility(self, runtime):
+        for count in (0, 2):
+            cuda = Mock()
             cuda.device_count.return_value = count
-            cuda.get_device_capability.return_value = arch
-            cuda.mem_get_info.return_value = free << 30, 12 << 30
-            with self.assertRaises(SetupError):
+            with self.assertRaisesRegex(SetupError, f"{count} visible.*sm_86.*CUDA_VISIBLE_DEVICES"):
+                system.check_gpu(SimpleNamespace(cuda=cuda))
+            cuda.get_device_name.assert_not_called()
+            cuda.get_device_capability.assert_not_called()
+            cuda.mem_get_info.assert_not_called()
+
+    @patch("torifuda.cuda.runtime")
+    def test_gpu_capability_and_memory(self, runtime):
+        cuda = Mock()
+        torch = SimpleNamespace(cuda=cuda, version=SimpleNamespace(cuda="12.6"))
+        cuda.device_count.return_value = 1
+        cuda.get_device_name.return_value = "Example GPU"
+        for minor in (0, 9):
+            cuda.get_device_capability.return_value = (8, minor)
+            with self.assertRaisesRegex(SetupError, rf"Example GPU.*8\.{minor}.*sm_86.*CUDA_VISIBLE_DEVICES"):
                 system.check_gpu(torch)
+        cuda.mem_get_info.assert_not_called()
+        cuda.get_device_capability.return_value = (8, 6)
+        cuda.mem_get_info.return_value = (11 << 30) - 1, 12 << 30
+        with self.assertRaisesRegex(SetupError, r"Example GPU.*8\.6.*11263 MiB.*11 GiB.*[Ff]ree"):
+            system.check_gpu(torch)
+        cuda.mem_get_info.return_value = 11 << 30, 12 << 30
+        report = system.check_gpu(torch)
+        self.assertEqual(report["name"], "Example GPU")
+        self.assertEqual(report["capability"], "8.6")
+        self.assertEqual(report["free"], 11 << 30)

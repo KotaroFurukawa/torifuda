@@ -115,13 +115,27 @@ def check_gpu(torch):
     from .cuda import runtime
 
     loaded = runtime(torch)
-    if torch.cuda.device_count() != 1 or torch.cuda.get_device_capability() != (8, 6):
-        raise SetupError("Make exactly one sm_86 GPU visible")
+    count = torch.cuda.device_count()
+    select = "Select exactly one sm_86 GPU with CUDA_VISIBLE_DEVICES and restart"
+    if count == 0:
+        raise SetupError(f"0 visible CUDA GPUs. Check the NVIDIA driver and GPU access. {select}")
+    if count != 1:
+        raise SetupError(f"{count} visible CUDA GPUs. {select}")
+    name = torch.cuda.get_device_name()
+    major, minor = torch.cuda.get_device_capability()
+    capability = f"{major}.{minor}"
+    device = f"{name} (compute capability {capability})"
+    if (major, minor) != (8, 6):
+        raise SetupError(f"Unsupported GPU {device}. {select}")
     free, total = torch.cuda.mem_get_info()
     if free < MIN_FREE:
-        raise SetupError(f"Need at least 11 GiB of free VRAM at startup ({free // 2**20} MiB available)")
+        raise SetupError(
+            f"{device} has {free // 2**20} MiB available. "
+            "Startup requires at least 11 GiB of free VRAM. Free GPU memory and retry"
+        )
     return {
-        "name": torch.cuda.get_device_name(),
+        "name": name,
+        "capability": capability,
         "free": free,
         "total": total,
         "torch_cuda": torch.version.cuda,

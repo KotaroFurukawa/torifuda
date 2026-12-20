@@ -18,7 +18,10 @@ SCHEMA = "joint_schema_model.py"
 REVERIFY = (
     "Model verification missing or out of date. Run torifuda verify --source PATH with the right format"
 )
-CONSENT = "Review joint_schema_model.py and add --trust-model-code to verify or decide"
+CONSENT = (
+    "Review joint_schema_model.py. Only if you trust it, add --trust-model-code "
+    "to verify, decide, serve or pack-q4"
+)
 
 
 def source_path(path):
