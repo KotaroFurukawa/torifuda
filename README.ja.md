@@ -16,7 +16,7 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 | GPU | 計算能力 8.6 または 8.9（試験対応）の可視 GPU を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB 以上の空きが必要です。その他の機種 での動作は未確認です。他の GPU 利用は止めておきます。 |
 | ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
 | 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
-| 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。Q8 重み、動画、複数画像、バッチ、文章生成は対象外です。 |
+| 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。開発版の CLI・Python は[複数入力](#複数の入力をまとめて判定する)にも対応します。Q8 重み、動画、1 入力に複数画像、文章生成は対象外です。 |
 
 ローカルファイルと CPU メモリを使います。判定中は選んだモデルをその場所に置いてください。CLI はモデルを自動取得しません。起動時や判定ごとに大きな読込みがあり、時間がかかる場合があります。一般的な精度、長時間の安定性、他機種の性能は未確認です。重要な判断には人の確認を入れてください。
 
@@ -169,7 +169,7 @@ uv run --frozen --offline torifuda build --strata-source "$PWD/../Strata"
 
 ### CPU 命令の選択
 
-`build`、`doctor`、`decide`、`serve` では `--cpu-isa auto|avx2|avx512`、Python では `classifier(Path(source), cpu_isa="avx2")` で選べます。既定の `auto` は、ネイティブコードのロード前に Linux で全コアに共通する CPU・OS のフラグを確認します。AVX-512 を利用可能でビルド済みならそれを選び、それ以外は AVX2 を使います。最低限必要なフラグは `pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma` です。AVX-512 ではさらに `avx512f avx512bw avx512cd avx512dq avx512vl` が必要です。明示した経路が使えないと起動時に止まります。
+`build`、`doctor`、`decide`、`batch`、`serve` では `--cpu-isa auto|avx2|avx512`、Python では `classifier(Path(source), cpu_isa="avx2")` で選べます。既定の `auto` は、ネイティブコードのロード前に Linux で全コアに共通する CPU・OS のフラグを確認します。AVX-512 を利用可能でビルド済みならそれを選び、それ以外は AVX2 を使います。最低限必要なフラグは `pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma` です。AVX-512 ではさらに `avx512f avx512bw avx512cd avx512dq avx512vl` が必要です。明示した経路が使えないと起動時に止まります。
 
 対応する AVX-512 機での通常ビルドは両方の実装を含みます。`build --cpu-isa avx512` でも両方を指定できます。`build --cpu-isa avx2` は AVX2 のみ構築します。Strata の指定は上記に従います。`doctor` はハードウェアに基づく選択を、`doctor --runtime-only` は選択した `cpu` と構築済みの `built` を返します。実際の経路と重みは標準エラーの起動通知か Python の classifier の `cpu_isa` と `format` で確認できます。HTTP クライアントからは変更できません。
 
@@ -236,7 +236,7 @@ for name, pin in json.load(open("src/torifuda/pins.json"))["files"].items():
 uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-code
 ```
 
-成功時は `"verified": 50` と `"trust_model_code": true` が含まれます。`--trust-model-code` を外して検証すると、過去の同意も含めて未同意の状態になります。同意不足なら `joint_schema_model.py` を確認し、信頼できる場合にだけ上のコマンドを実行してください。検証記録がまだない場合は `decide`、`serve`、`pack-q4` でもこのオプションを付けると全件検証します。原本と検証記録（`$XDG_CACHE_HOME/torifuda` または `~/.cache/torifuda`）は信頼できるローカルストレージに置き、記録は原本の外に保存してください。使用中の原本は変更しないでください。
+成功時は `"verified": 50` と `"trust_model_code": true` が含まれます。`--trust-model-code` を外して検証すると、過去の同意も含めて未同意の状態になります。同意不足なら `joint_schema_model.py` を確認し、信頼できる場合にだけ上のコマンドを実行してください。検証記録がまだない場合は `decide`、`batch`、`serve`、`pack-q4` でもこのオプションを付けると全件検証します。原本と検証記録（`$XDG_CACHE_HOME/torifuda` または `~/.cache/torifuda`）は信頼できるローカルストレージに置き、記録は原本の外に保存してください。使用中の原本は変更しないでください。
 
 毎起動時に版、実パス、デバイス、inode、サイズと時刻を照合し、実行する Python のバイト列を再度ハッシュします。差があれば再検証が必要です。原本全体のハッシュを取り直すには `verify` を再実行します。判定時も同じキャッシュの保存先を使ってください。
 
@@ -262,7 +262,7 @@ uv run --frozen --offline torifuda serve --format q4 --source "$CLEF2_Q4" --port
 
 ### 起動時の Expert キャッシュ選択
 
-`decide` と `serve` では `--expert-cache standard|large-base|large-recent`、Python では
+`decide`、`batch`、`serve` では `--expert-cache standard|large-base|large-recent`、Python では
 `classifier(Path(source), format="q4", expert_cache="large-base")` のように指定します。
 変更には再起動が必要です。BF16 は `standard`（各層の基本 20 枠と短文用 5 枠）のみです。
 
@@ -393,7 +393,7 @@ CPU 選択とモデル読込みの前に検査するようになりました。�
 問題があっても `ready` を出さずにエラーを JSON で 1 行返し、終了 2 になります。例えば画像が 2 件なら
 候補の不備より先に拒否し、画像が 1 件なら URL の不備より先に候補を検査します。判定時にも入力を検証し、
 予約トークンやトークン数の検査、画像の復号と寸法などの確認を行います。先頭の識別情報が正しくても
-途中で切れた画像は `ready` の後に拒否されることがあります。JSON Lines ではモデルを先に読み込み、1 行ずつ処理します。
+途中で切れた画像は `ready` の後に拒否されることがあります。`decide` の JSON Lines ではモデルを先に読み込み、1 行ずつ処理します。
 
 新しい `build/native.json` の `toolchain` に CMake が選んだコンパイラとリンカーの版・ハッシュ、
 Ninja が展開したコンパイル・リンクコマンドを記録します。パスやフラグを含むので手元に保管してください。
@@ -413,6 +413,68 @@ PyTorch の既定の浮動小数点型は float32、既定デバイスは CPU �
 ネイティブ処理のエラーでプロセス全体が終了することがあります。固定版の Strata では、通常の注意機構の top-k 処理でも CUDA エラー時に `std::exit(1)` を呼ぶ経路があります。Python に制御が戻らず、例外処理、`with` の後始末、HTTP 500 の応答を保証できません。呼び出し側の稼働を続ける必要がある場合は、判定を子プロセスに分け、終了状態と各要求への応答を監視してください。応答がなければ失敗として扱います。
 
 Python に例外が届いたら `with` を抜けます。最初の例外を保ち、終了時に失敗した処理名を `__notes__` に記録します。CLI はその処理名を標準エラーに出します。終了だけが失敗した場合も終了コードは 1 です。初期化の途中で中断しても、未完了の作業がなく解放を確認できれば同じプロセスで再生成できます。同期・終了などの成否が不明なら再開を拒否します。再起動を求められた場合や CUDA 障害時には旧プロセスを終了し、`nvidia-smi` で旧 PID が消えたことと空きを確認し、新しいプロセスで `doctor --runtime-only` を通してから起動し直してください。
+
+## 複数の入力をまとめて判定する
+
+開発版の `batch` と `decide_many` には文章や画像を 1〜8 件ずつ渡せます。公開版 v0.2.0 では使えません。各入力の設問は一緒に判定し、入力間で文脈は共有しません。既存のビルド、重みの検証・コード実行への同意、専用 GPU の条件は共通です。以下は検証済みの Q4 を使い、作業ディレクトリに `inputs.jsonl` を作ります。
+
+```bash
+uv run --frozen --offline python - <<'PY' > inputs.jsonl
+import json
+from pathlib import Path
+from torifuda.protocol import image_url
+
+for name in ("example", "joint", "color"):
+    item = json.loads(Path(name + ".json").read_bytes())
+    item["id"] = name
+    if name == "color":
+        item["images"] = [image_url(Path("examples/red.png"))]
+    print(json.dumps(item))
+PY
+uv run --frozen --offline torifuda batch --source "$CLEF2_Q4" --format q4 --batch-size 4 < inputs.jsonl
+```
+
+`batch` は `--batch-size` の行数が揃うか標準入力が閉じるまで待ちます。上の例は EOF で 3 件・4 問を処理し、入力順に 3 行を返します。1 行ずつ送ってすぐ応答を待つ用途には `decide` を使ってください。プログラムからは標準出力と標準エラーを並行して読み、最後の行の後で標準入力を閉じてください。
+
+- 入力は 1 行に JSON オブジェクト 1 個です。各行の制限、任意の `id`、画像の `images`、成功時の `raw` は `decide` と同じです。順番で対応させるので同じ ID があっても区別できます。HTTP は引き続き 1 要求 1 入力で、配列の `state` は一つの入力です。
+- 不正な行も 1 件に数え、その位置に `error`、1 始まりの `line`、取得・検証できた場合は `id` を返します。後続の正常行も処理し、全件成功は終了 0、入力不備があれば 2 です。判定中の内部障害は終了 1 で停止し、標準エラーに未返却の先頭行を示します。応答数と終了値を確認してください。
+
+### Python で順序と部分エラーを扱う
+
+```bash
+uv run --frozen --offline python - "$CLEF2_Q4" <<'PY'
+import json
+import sys
+from pathlib import Path
+from torifuda.runtime import classifier
+
+item = json.loads(Path("joint.json").read_bytes())
+other = {**item, "state": "I'd like to buy shoes."}
+with classifier(Path(sys.argv[1]), format="q4") as model:
+    first, bad, last = model.decide_many([item, {}, other])
+    assert bad == {"error": "invalid_request"}
+    print(first["answers"], last["answers"])
+PY
+```
+
+`decide_many` には `decide` と同じ辞書をリストにして渡します。`model` は必須で、CLI 用の `id` は外します。成功要素は `model`、`answers`、`usage` を含みます。リスト以外、空、9 件以上は推論前に `ValueError` になります。入力エラー後は次の入力を判定できます。推論中に例外が出たらその classifier の利用をやめ、コンテキストを終了してください。単独判定と同様、呼び出しを同じスレッドにまとめることを推奨します。
+
+各入力で画像込み 4,096 トークンを超えると `too_many_tokens` です。合計だけが超える場合は順序を保って分けます。単独と 1 件の端数は通常の単独経路を使います。
+
+Q4 の標準設定では、分割後に有効な入力が 2 件以上あると、層ごとに Expert の重みをまとめて GPU に転送します。基本 68 枠を保ち、短文用の 16 枠をいったん解放して 1 層分（432 MiB）を使います。次の短い単独入力で空きがあれば 16 枠に戻ります。空きが足りず共有領域を用意できない組、BF16、Q4 の標準以外のキャッシュ設定は順番に 1 件ずつ処理します。実行中の GPU 障害は再試行しません。
+
+### 件数を選ぶ
+
+RTX 3060 の標準 Q4 で測った例です。予熱後の同じ画像付き MMBench 96 件を使い、CLI の 3 周の中央値を示します。先頭は最初の送信から 1 行目を受け取るまで、p95 は組の送信から各行の受信までの 96 件中 92 番目です。呼び出す側で件数が揃うまでの待ち時間は含みません。
+
+| 指定件数 | 件/秒 | 先頭（秒） | p95（秒） |
+|---|---:|---:|---:|
+| 単独 | 0.960 | 1.07 | 1.22 |
+| 2 | 1.362 | 1.71 | 1.71 |
+| 4 | 1.511 | 2.86 | 2.99 |
+| 8 | 1.588 | 5.57 | 5.57 |
+
+すぐに最初の結果が必要なら単独判定を使います。複数の画像が揃っている場合はまず 4 件を試し、待ち時間より処理量を重視する場合は 8 件と比較してください。入力の長さや先頭の画像で速度は変わります。
 
 ## 試験とトラブル対応
 

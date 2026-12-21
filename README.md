@@ -16,7 +16,7 @@ This development branch adds GPU and model consent diagnostics to the v0.2.0 pre
 | GPU | One visible GPU with compute capability 8.6 or 8.9 (experimental). Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. Other models are untested. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
-| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. No Q8 weights, video, multiple images, batching or text generation. |
+| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. The development CLI and Python interfaces also handle [multiple inputs](#classify-several-inputs-together). No Q8 weights, video, multiple images per input or text generation. |
 
 The classifier uses local files and CPU memory. Keep the selected model directory available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
 
@@ -171,7 +171,7 @@ An isolated runtime can carry the matching Python package, `build/native.json` a
 
 ### CPU selection
 
-`build`, `doctor`, `decide` and `serve` accept `--cpu-isa auto|avx2|avx512`. Python accepts `classifier(Path(source), cpu_isa="avx2")`. The default `auto` checks Linux CPU and OS flags across cores before loading native code. It uses AVX-512 when supported and built, otherwise AVX2. The minimum flags are `pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma`. AVX-512 additionally requires `avx512f avx512bw avx512cd avx512dq avx512vl`. Unsupported explicit selections fail at startup.
+`build`, `doctor`, `decide`, `batch` and `serve` accept `--cpu-isa auto|avx2|avx512`. Python accepts `classifier(Path(source), cpu_isa="avx2")`. The default `auto` checks Linux CPU and OS flags across cores before loading native code. It uses AVX-512 when supported and built, otherwise AVX2. The minimum flags are `pni ssse3 sse4_1 sse4_2 popcnt xsave avx avx2 fma`. AVX-512 additionally requires `avx512f avx512bw avx512cd avx512dq avx512vl`. Unsupported explicit selections fail at startup.
 
 A default build on a compatible AVX-512 machine includes both implementations. `build --cpu-isa avx512` explicitly requests this pair. `build --cpu-isa avx2` builds just the AVX2 path. Use the same Strata source option as above. `doctor` reports the hardware choice. `doctor --runtime-only` reports the selected `cpu` and `built` paths. Check `cpu_isa` and `format` in the ready message on stderr or on the Python classifier. HTTP clients cannot override them.
 
@@ -238,7 +238,7 @@ After review, run the following to verify every file's size and SHA-256 and reco
 uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-code
 ```
 
-Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. If consent is missing, review `joint_schema_model.py` and run the command above only if you trust it. Giving the flag to `decide`, `serve` or `pack-q4` at first use also runs full verification. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
+Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. If consent is missing, review `joint_schema_model.py` and run the command above only if you trust it. Giving the flag to `decide`, `batch`, `serve` or `pack-q4` at first use also runs full verification. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
 
 Each startup compares revision, resolved path, device, inode, size and timestamps, then hashes the exact Python bytes it executes. Changes require a new verification. To rehash all weights, rerun `verify`. Leave the same cache location in use for inference.
 
@@ -264,7 +264,7 @@ The `torifuda-q4-v1` manifest records the model, revision, layout, sizes and SHA
 
 ### Expert cache at startup
 
-`decide` and `serve` accept `--expert-cache standard|large-base|large-recent`. Python accepts
+`decide`, `batch` and `serve` accept `--expert-cache standard|large-base|large-recent`. Python accepts
 `classifier(Path(source), format="q4", expert_cache="large-base")`. Restart to change it.
 BF16 allows only `standard` (20 base slots and 5 optional slots per layer).
 
@@ -401,7 +401,7 @@ For example, two images take precedence over bad options, while bad options take
 precedence over a malformed URL in a one-item list. The model still validates the
 request, checks reserved tokens and token limits, and decodes and verifies images
 (including dimensions). A truncated file with a valid signature can fail after
-`ready`. JSON Lines still loads the model first and processes one line at a time.
+`ready`. `decide` with JSON Lines loads the model first and processes one line at a time.
 
 Inspect `toolchain` in a new `build/native.json` for CMake's compiler and linker selections,
 versions, hashes and Ninja's expanded compile and link commands. Keep the record local as
@@ -421,6 +421,68 @@ When returning from a long input to at most 768 tokens, Torifuda may restore the
 Some native errors can terminate the entire process. Even the ordinary attention top-k path in the pinned Strata code can call `std::exit(1)` on a CUDA error. Python may never regain control, so exception handlers, `with` cleanup and HTTP 500 responses are not guaranteed. If the caller must stay available, run decisions in a child process and monitor both its exit status and the response to each request. Treat a missing response as a failure.
 
 When an exception reaches Python, leave the `with` block. Python preserves the first exception and records failed cleanup steps in `__notes__`. The CLI reports these steps on stderr. A shutdown failure alone gives exit code 1. After interrupted initialization you can reopen in the same process if work has drained and release was confirmed. Torifuda refuses to reopen if synchronization or cleanup is uncertain. On a restart request or CUDA fault, exit the old process, check with `nvidia-smi` that its PID is gone and memory is free, then run `doctor --runtime-only` in a fresh process before starting again.
+
+## Classify several inputs together
+
+The development branch adds `batch` and `decide_many` for 1–8 independent inputs at a time. These interfaces are unavailable in the published v0.2.0. Questions within one input stay together. Each input has its own context. The same build, verified weights, consent to run model code and dedicated GPU requirements apply. This example uses a verified Q4 directory and writes `inputs.jsonl` in the working directory.
+
+```bash
+uv run --frozen --offline python - <<'PY' > inputs.jsonl
+import json
+from pathlib import Path
+from torifuda.protocol import image_url
+
+for name in ("example", "joint", "color"):
+    item = json.loads(Path(name + ".json").read_bytes())
+    item["id"] = name
+    if name == "color":
+        item["images"] = [image_url(Path("examples/red.png"))]
+    print(json.dumps(item))
+PY
+uv run --frozen --offline torifuda batch --source "$CLEF2_Q4" --format q4 --batch-size 4 < inputs.jsonl
+```
+
+`batch` waits for `--batch-size` lines or EOF. This example reaches EOF with three inputs and four questions, so it returns three lines in input order. For an immediate reply after each line, use `decide`. A program driving the CLI should drain stdout and stderr concurrently and close stdin after the final line.
+
+- Send one JSON object per line. Each line has the same limits, optional `id`, inline `images` and successful `raw` output as `decide`. Match responses by position even if IDs repeat. HTTP continues to take one input per request. An array in `state` is one input.
+- An invalid line counts toward the group size. Its response contains `error`, a one-based `line` and the `id` when available and valid. Processing continues. Exit status is 0 for success and 2 for input errors. An internal inference failure stops processing with status 1. Standard error identifies the first unreturned line. Check both the response count and exit status.
+
+### Handle partial errors in Python
+
+```bash
+uv run --frozen --offline python - "$CLEF2_Q4" <<'PY'
+import json
+import sys
+from pathlib import Path
+from torifuda.runtime import classifier
+
+item = json.loads(Path("joint.json").read_bytes())
+other = {**item, "state": "I'd like to buy shoes."}
+with classifier(Path(sys.argv[1]), format="q4") as model:
+    first, bad, last = model.decide_many([item, {}, other])
+    assert bad == {"error": "invalid_request"}
+    print(first["answers"], last["answers"])
+PY
+```
+
+Pass `decide_many` a list of the same dictionaries you would pass to `decide`. Include `model` and remove the CLI-only `id`. Each successful entry has `model`, `answers` and `usage`. A non-list, an empty list or more than eight entries raises `ValueError` before inference. You can continue after an input error. If inference raises an exception, stop using the classifier and exit its context. As with single decisions, we recommend making calls from the same thread.
+
+An input above 4,096 tokens including its image gets `too_many_tokens`. If only the sum exceeds the limit, the runtime splits the group in order. A single input or a one-item tail uses the usual single path.
+
+With the standard Q4 cache, groups with at least two valid inputs after splitting share expert weight transfers within each layer. The 68 base slots stay in place. Torifuda releases the 16 optional short-input slots and uses 432 MiB for one layer. The next short single input restores those slots if space allows. Groups that cannot reserve the shared buffer, BF16 and nonstandard Q4 caches use sequential inference. GPU failures during inference are not retried.
+
+### Choose a group size
+
+These CLI measurements used standard Q4 on an RTX 3060 and the same 96 MMBench inputs with images after warm-up. Each column shows a median across three runs. The first reply is timed from the first send. The p95 is the 92nd of 96 waits, each measured from sending a group to receiving that line. Time spent collecting inputs before submission is excluded.
+
+| Group size | Inputs/s | First reply (s) | p95 (s) |
+|---|---:|---:|---:|
+| Single | 0.960 | 1.07 | 1.22 |
+| 2 | 1.362 | 1.71 | 1.71 |
+| 4 | 1.511 | 2.86 | 2.99 |
+| 8 | 1.588 | 5.57 | 5.57 |
+
+Use single decisions for an immediate reply. When images are already available, try four at a time and compare with eight if throughput matters more than the first reply. Input lengths and the first image can affect performance.
 
 ## Test and troubleshoot
 
