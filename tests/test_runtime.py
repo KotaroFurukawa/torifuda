@@ -724,3 +724,39 @@ class LifecycleTests(unittest.TestCase):
                 pending.set()
         self.assertLess(self.events.index("worker"), self.events.index("close"))
         self.check_released()
+
+    def test_batch_contract(self):
+        from torifuda.protocol import Invalid
+
+        def encode(_, __, value):
+            if value is None:
+                raise Invalid("invalid_request")
+            return None, [], []
+
+        with self.session() as model, patch.object(self.runtime.inputs, "encode", side_effect=encode) as fn:
+            for value in (None, (), {}, "s", [], [{}] * 9):
+                with self.assertRaises(ValueError):
+                    model.decide_many(value)
+            fn.assert_not_called()
+            record = {"state": ["x"]}
+            data = [record, None] * 4
+            self.assertEqual(model.decide_many(data), [{"ok": True}, {"error": "invalid_request"}] * 4)
+            self.assertEqual(data, [{"state": ["x"]}, None] * 4)
+            self.assertEqual(model.decide_many([record]), [model.decide(record)])
+            self.assertEqual(model.classify_many([record]), [{"ok": True, "raw": {}}])
+            with ThreadPoolExecutor(1) as pool:
+                self.assertEqual(pool.submit(model.decide_many, [record]).result(), [{"ok": True}])
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            model.decide_many([{}])
+        self.check_released()
+
+    def test_batch_fatal_closes_classifier(self):
+        with self.session() as model:
+            self.failures["infer"] = RuntimeError("CUDA")
+            with self.assertRaisesRegex(RuntimeError, "CUDA"):
+                model.decide_many([{}, {}])
+            self.assertEqual(self.events.count("infer"), 1)
+            for call, arg in ((model.decide, {}), (model.decide_many, [{}])):
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    call(arg)
+        self.check_released()

@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from contextlib import contextmanager
+from itertools import batched
 from pathlib import Path
 
 from .system import (
@@ -36,7 +37,7 @@ def lines(stream, single):
             yield None
 
 
-def requests(stream, output, *, single=False, image=None):
+def parsed(stream, *, single=False, image=None):
     from .protocol import MODEL, Invalid, _preflight, image_url, parse
 
     for line, data in enumerate(lines(stream, single), 1):
@@ -58,10 +59,42 @@ def requests(stream, output, *, single=False, image=None):
             if single:
                 _preflight(request)
         except Invalid as exc:
-            emit(output, {**tracking, "error": str(exc), "line": line})
+            yield line, {**tracking, "error": str(exc), "line": line}, None
+        else:
+            yield line, tracking, request
+
+
+def requests(stream, output, *, single=False, image=None):
+    for line, tracking, request in parsed(stream, single=single, image=image):
+        if request is None:
+            emit(output, tracking)
             yield None
         else:
             yield line, tracking, request
+
+
+def batch(model, stream, output, size):
+    status = 0
+    first_unsent = 1
+    try:
+        for rows in batched(parsed(stream), size):
+            # Keep parse errors in their original slots. IDs need not be unique.
+            valid = [req for _, _, req in rows if req is not None]
+            results = model.classify_many(valid) if valid else []
+            if len(results) != len(valid):
+                raise RuntimeError("Unexpected batch result count")
+            answers = iter(results)
+            for line, tracking, request in rows:
+                item = tracking if request is None else {**tracking, **next(answers)}
+                if "error" in item:
+                    status = 2
+                    item["line"] = line
+                emit(output, item)
+                first_unsent += 1
+    except BaseException:
+        print(f"torifuda: batch output incomplete from line {first_unsent}", file=sys.stderr)
+        raise
+    return status
 
 
 def emit(output, answer):
@@ -144,6 +177,8 @@ def run(args):
             file=sys.stderr,
             flush=True,
         )
+        if args.command == "batch":
+            return batch(model, sys.stdin.buffer, sys.stdout, args.batch_size)
         if args.file is None:
             return serve(model, sys.stdin.buffer, sys.stdout)
         return decisions(model, [row], sys.stdout)
@@ -160,24 +195,30 @@ def main(argv=None):
     build.add_argument("--strata-source", type=Path, help="clean Strata Git root at the pinned revision")
     check = commands.add_parser("verify", help="hash all required files", allow_abbrev=False)
     decide = commands.add_parser("decide", help="classify a file or read JSON Lines", allow_abbrev=False)
+    many = commands.add_parser(
+        "batch",
+        help="read ordered JSON Lines in groups (use decide for immediate replies)",
+        allow_abbrev=False,
+    )
+    many.add_argument("--batch-size", type=int, required=True, choices=range(1, 9))
     server = commands.add_parser("serve", help="local SystemOne HTTP on 127.0.0.1", allow_abbrev=False)
     server.add_argument("--port", type=int, default=8000, help="loopback port (0 for an assigned port)")
     pack = commands.add_parser("pack-q4", help="convert the pinned BF16 release locally", allow_abbrev=False)
     pack.add_argument("--output", type=Path, required=True, help="new directory outside the source")
-    for command in (inspect, build, decide, server):
+    for command in (inspect, build, decide, many, server):
         command.add_argument(
             "--cpu-isa", choices=ISA_CHOICES, default="auto", help="select the native CPU path"
         )
-    for command in (check, decide, server):
+    for command in (check, decide, many, server):
         command.add_argument("--format", choices=("bf16", "q4"), default="bf16")
-    for command in (check, decide, server, pack):
+    for command in (check, decide, many, server, pack):
         command.add_argument("--source", type=Path, required=True)
         command.add_argument(
             "--trust-model-code", action="store_true", help="authorize the reviewed joint_schema_model.py"
         )
     decide.add_argument("--file", type=Path, help="one JSON request instead of JSON Lines on stdin")
     decide.add_argument("--image", type=Path, help="local PNG or JPEG for --file")
-    for command in (decide, server):
+    for command in (decide, many, server):
         command.add_argument(
             "--expert-cache",
             choices=tuple(Q4_CACHES),
@@ -190,6 +231,8 @@ def main(argv=None):
         if args.command == "serve":
             if not 0 <= args.port <= 65535:
                 parser.error("--port must be between 0 and 65535")
+            return run(args)
+        if args.command == "batch":
             return run(args)
         if args.command == "decide":
             if args.image is not None and args.file is None:

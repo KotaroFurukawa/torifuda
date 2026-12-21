@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 from . import inputs, kernels
 from .experts import Experts, check_startup_cache
 from .kernels import Kernels, ptr
-from .protocol import CONTEXT, result
+from .protocol import CONTEXT, Invalid, result
 from .system import CleanupNote, SetupError, cache_slots, check_cpu, check_environment, check_gpu
 from .verify import authorize, load_schema
 from .weights import BASE, ModelFiles
@@ -208,7 +208,15 @@ class _Classifier:
         """Return model, answers and usage for one request without CLI metadata."""
         return self.classify(request)[0]
 
-    def classify(self, request):
+    def decide_many(self, requests):
+        """Return one decide response or {"error": code} per input, in order."""
+        items = self.classify_many(requests)
+        for item in items:
+            item.pop("raw", None)
+        return items
+
+    @contextmanager
+    def _execution(self):
         with self.lock:
             if not self.active:
                 raise RuntimeError("Classifier closed")
@@ -217,13 +225,37 @@ class _Classifier:
             check_environment()
             _check_torch_settings()
             with _on_stream(self.stream):
-                encoded, images, dims = inputs.encode(self.schema, self.processor, request)
+                yield
+
+    def classify(self, request):
+        with self._execution():
+            item = inputs.encode(self.schema, self.processor, request)
+            return self._predict(request, item)
+
+    def _predict(self, request, item):
+        try:
+            return self.infer(request, *item)
+        except BaseException as exc:
+            self.active = False
+            self.failed_frames = exc.__traceback__
+            raise
+
+    def classify_many(self, requests):
+        """Like decide_many, including raw probabilities for the CLI."""
+        if not isinstance(requests, list) or not 1 <= len(requests) <= 8:
+            raise ValueError("Expected a list of 1 to 8 requests")
+        results = []
+        with self._execution():
+            for request in requests.copy():
                 try:
-                    return self.infer(request, encoded, images, dims)
-                except BaseException as exc:
-                    self.active = False
-                    self.failed_frames = exc.__traceback__
-                    raise
+                    item = inputs.encode(self.schema, self.processor, request)
+                except Invalid as exc:
+                    results.append({"error": str(exc)})
+                    continue
+                response, raw = self._predict(request, item)
+                results.append({**response, "raw": raw})
+                del item
+        return results
 
     def infer(self, request, encoded, images, dims):
         ids = encoded.input_ids

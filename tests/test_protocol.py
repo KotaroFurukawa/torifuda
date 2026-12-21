@@ -532,3 +532,71 @@ class Images(unittest.TestCase):
         ):
             with self.assertRaises(Invalid):
                 read_image(bad)
+
+
+class Batch(unittest.TestCase):
+    def send(self, data, size=4):
+        model = Mock()
+
+        def many(requests):
+            results = []
+            for request in requests:
+                try:
+                    answer, raw = Fixed().classify(request)
+                except Invalid as exc:
+                    results.append({"error": str(exc)})
+                else:
+                    results.append(dict(answer, raw=raw))
+            return results
+
+        model.classify_many.side_effect = many
+        out = io.StringIO()
+        status = cli.batch(model, io.BytesIO(data), out, size)
+        return status, [json.loads(s) for s in out.getvalue().splitlines()], model.classify_many
+
+    def test_parse_order_tail_and_duplicate_id(self):
+        ok = encode(body(id="same"))
+        bad = encode(body(id="same", questions={}))
+        data = b"!\n" + ok + bad + ok + ok + b"null\n" + ok + b"\xff\n" + ok.rstrip()
+        status, rows, many = self.send(data)
+        self.assertEqual(status, 2)
+        self.assertEqual([len(c.args[0]) for c in many.call_args_list], [3, 2, 1])
+        self.assertEqual([row.get("line") for row in rows], [1, None, 3, None, None, 6, None, 8, None])
+        self.assertEqual(rows[2], {"id": "same", "error": "invalid_question", "line": 3})
+        self.assertEqual(rows[1], Interface().send(ok)[1][0])
+        self.assertEqual([r for r in rows if "raw" in r], [rows[1]] * 5)
+
+    def test_empty_broken_and_limit(self):
+        self.assertEqual(self.send(b"")[:2], (0, []))
+        status, rows, many = self.send(b"!\n" * 8, 8)
+        self.assertEqual((status, len(rows)), (2, 8))
+        many.assert_not_called()
+        good = encode(body())
+        limit = b" " * (LINE_LIMIT + 1 - len(good)) + good
+        status, rows, _ = self.send(limit + b" " + limit + good, 2)
+        self.assertEqual(status, 2)
+        self.assertEqual(rows[0], rows[2])
+        self.assertEqual(rows[1], {"line": 2, "error": "line_too_long"})
+
+    def test_partial_output_and_fatal(self):
+        good = encode(body())
+        model = Mock()
+        model.classify_many.side_effect = [[{"ok": True}] * 2, RuntimeError("private")]
+        stream, out, err = io.BytesIO(good * 5), io.StringIO(), io.StringIO()
+        with redirect_stderr(err), self.assertRaises(RuntimeError):
+            cli.batch(model, stream, out, 2)
+        self.assertEqual(stream.read(), good)
+        self.assertEqual(len(out.getvalue().splitlines()), 2)
+        self.assertIn("line 3", err.getvalue())
+        self.assertNotIn("private", err.getvalue())
+
+    def test_size_and_flags(self):
+        with patch.object(cli, "run", return_value=0) as run, redirect_stderr(io.StringIO()):
+            args = ["batch", "--source", ".", "--format", "q4"]
+            for size in (0, 9, -1):
+                with self.assertRaises(SystemExit):
+                    cli.main(args + ["--batch-size", str(size)])
+            run.assert_not_called()
+            for size in (1, 4, 8):
+                self.assertEqual(cli.main(args + ["--batch-size", str(size)]), 0)
+                self.assertEqual(run.call_args.args[0].batch_size, size)
