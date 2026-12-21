@@ -14,6 +14,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
+
 import torifuda
 from torifuda import cli
 
@@ -760,6 +762,59 @@ class LifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "closed"):
                     call(arg)
         self.check_released()
+
+    def test_shared_plan_keeps_local_positions_and_waits_for_each_tile(self):
+        module = importlib.import_module("torifuda.experts")
+        expert = module.Experts.__new__(module.Experts)
+        expert.tile, expert.slots = 8, 68
+        expert.ordered = np.empty(256, dtype=np.int32)
+        expert.indices = np.full((1, 256), -1, dtype=np.int32)
+        metadata = np.empty(256 * 9 * 2, dtype=np.int32)
+        expert.maps = MagicMock()
+        expert.maps.numpy.return_value = metadata
+        expert.maps.__getitem__.side_effect = lambda s: Mock(cuda=Mock(return_value=metadata[s].copy()))
+
+        # Simulate clef_plan for one use of each distinct ID. Reuse the
+        # same ordered buffer as native_plan and pad each position to eight.
+        def plan(routes, slots, start):
+            flat = routes.ravel()
+            order = flat.argsort()
+            expert.ordered[: len(flat)] = flat[order]
+            pos = metadata[start : start + flat.size * 8].reshape(-1, 8)
+            pos.fill(-1)
+            pos[:, 0] = order
+            groups = [
+                module.Group(expert.ordered[i : i + 8], pos[i : i + 8], False) for i in range(0, flat.size, 8)
+            ]
+            return groups, pos.size
+
+        expert.native_plan = plan
+        # Cold first input touches only 8 experts. The second fills all
+        # 256 rows, including a tile that depends on the last transfer.
+        first = np.arange(248, 256, dtype=np.int32)[::-1]
+        second = np.arange(256, dtype=np.int32)[::-1]
+        routes = np.concatenate([first, second]).reshape(-1, 8)
+        for warm in (False, True):
+            expert.hits = expert.active = 0
+            if warm:
+                expert.indices[0, first] = np.arange(8)
+            before = expert.indices.copy()
+            with patch.object(module, "np", np):
+                base, prime, missing, maps, jobs = expert._shared_plan(0, routes, [1, 32])
+            self.assertEqual((base, prime), (8, 0) if warm else (0, 8))
+            self.assertEqual((expert.active, expert.hits), (264, 16 if warm else 8))
+            self.assertEqual(expert.indices.tolist(), before.tolist())
+            pool = np.concatenate([first, missing]) if warm else missing
+            self.assertEqual(sorted(pool), list(range(256)))
+            self.assertEqual(len(jobs[31 if warm else 32]), 1)
+            self.assertEqual(sum(map(len, jobs)), 33)
+            for ready, tiles in enumerate(jobs):
+                for seq, off, size, cols, rows, index in tiles:
+                    self.assertEqual((size, cols, rows), (8, 8, 1))
+                    local = maps[off : off + size * cols].reshape(size, cols)[:, 0]
+                    slots = maps[index : index + size]
+                    self.assertEqual(pool[slots].tolist(), (first, second)[seq][local].tolist())
+                    self.assertEqual(ready, max(0, 1 + (slots.max() - base) // 8))
 
     def test_q4_pool_allocation_boundary(self):
         e = importlib.import_module("torifuda.experts")
