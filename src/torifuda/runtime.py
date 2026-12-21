@@ -1,10 +1,13 @@
-"""A single 4K prefill on a non-default CUDA stream. No text generation."""
+"""Independent 4K prefills on a non-default CUDA stream. No text generation."""
+
+from __future__ import annotations
 
 import json
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -136,6 +139,24 @@ def classifier(source, *, trust=False, warm=False, format="bf16", cpu_isa="auto"
         _OWNER.release()
 
 
+@dataclass
+class _Sequence:
+    h: torch.Tensor
+    lexical: torch.Tensor
+    positions: torch.Tensor | None
+    cells: int
+    pending: Future
+
+
+@dataclass
+class _Route:
+    x: torch.Tensor
+    xb: torch.Tensor
+    raw: torch.Tensor
+    weights: torch.Tensor
+    ids: torch.Tensor
+
+
 class _Classifier:
     def __init__(self):
         self.lock = threading.Lock()
@@ -230,11 +251,13 @@ class _Classifier:
     def classify(self, request):
         with self._execution():
             item = inputs.encode(self.schema, self.processor, request)
-            return self._predict(request, item)
+            with self._inference():
+                return self.infer(request, *item)
 
-    def _predict(self, request, item):
+    @contextmanager
+    def _inference(self):
         try:
-            return self.infer(request, *item)
+            yield
         except BaseException as exc:
             self.active = False
             self.failed_frames = exc.__traceback__
@@ -244,23 +267,55 @@ class _Classifier:
         """Like decide_many, including raw probabilities for the CLI."""
         if not isinstance(requests, list) or not 1 <= len(requests) <= 8:
             raise ValueError("Expected a list of 1 to 8 requests")
-        results = []
         with self._execution():
-            for request in requests.copy():
-                try:
-                    item = inputs.encode(self.schema, self.processor, request)
-                except Invalid as exc:
-                    results.append({"error": str(exc)})
-                    continue
-                response, raw = self._predict(request, item)
-                results.append({**response, "raw": raw})
-                del item
-        return results
+            batch = requests.copy()
+            results = [None] * len(batch)
+            for group, tokens in self._groups(batch, results):
+                with self._inference():
+                    items = [item for _, item in group]
+                    pool = self.experts.shared_pool(tokens) if len(items) > 1 else None
+                    if pool is None:
+                        decisions = [self.infer(*item) for item in items]
+                    else:
+                        decisions = self._run(items, pool)
+                        del pool
+                    for (index, _), (response, raw) in zip(group, decisions, strict=True):
+                        results[index] = {**response, "raw": raw}
+                del items, group
+            return results
+
+    def _groups(self, requests, results):
+        share = self.format == "q4" and self.experts.requested == "standard" and len(requests) > 1
+        group = []
+        tokens = 0
+        for index, request in enumerate(requests):
+            try:
+                encoded, images, dims = inputs.encode(self.schema, self.processor, request)
+            except Invalid as exc:
+                results[index] = {"error": str(exc)}
+                continue
+            if not share:
+                yield [(index, (request, encoded, images, dims))], 0
+                del images
+                continue
+            # Keep at most one full-resolution decode. All queued images
+            # already have the exact grid used by the single vision tower.
+            images = [inputs.resize(image, dim) for image, dim in zip(images, dims, strict=True)]
+            n = len(encoded.input_ids)
+            if tokens + n > CONTEXT:
+                yield group, tokens
+                group, tokens = [], 0
+            group.append((index, (request, encoded, images, dims)))
+            tokens += n
+        if group:
+            yield group, tokens
 
     def infer(self, request, encoded, images, dims):
+        self.experts.prepare(len(encoded.input_ids))
+        return self._run([(request, encoded, images, dims)], None)[0]
+
+    def _start(self, encoded, images, dims):
         ids = encoded.input_ids
-        n = len(ids)
-        self.experts.prepare(n)
         indices = torch.tensor(ids, dtype=torch.int32)
         pending = self.executor.submit(self.gather, indices)
         x = self.files.embed.index_select(0, indices).cuda()
@@ -274,17 +329,28 @@ class _Classifier:
             cells = height * width
             x[offset : offset + cells] = inputs.vision(self.w, images[0], dims[0])
         torch.cuda.synchronize()
-        h = x.float().repeat(1, 4)
-        del x
+        return _Sequence(x.float().repeat(1, 4), lexical, positions, cells, pending)
+
+    def _run(self, items, pool):
+        sequences = [self._start(encoded, images, dims) for _, encoded, images, dims in items]
         for layer in range(40):
             base = BASE + f"{layer}."
-            if layer == 1:
-                history = torch.zeros((18, 8192), device="cuda", dtype=torch.float32)
-                self.ple(h, pending.result().cuda(non_blocking=True), history)
-            self.attention(h, base, positions, layer % 4 == 3)
-            self.mlp(layer, h, base)
-        last = self.mixing(h, "model.language_model.hyper_connection_mixer.", final=True)
-        del h
+            for seq in sequences:
+                if layer == 1:
+                    history = torch.zeros((18, 8192), device="cuda", dtype=torch.float32)
+                    self.ple(seq.h, seq.pending.result().cuda(non_blocking=True), history)
+                self.attention(seq.h, base, seq.positions, layer % 4 == 3)
+            self.mlp(layer, sequences, base, pool)
+        return [
+            self._answer(request, encoded, seq)
+            for (request, encoded, _, _), seq in zip(items, sequences, strict=True)
+        ]
+
+    def _answer(self, request, encoded, seq):
+        n = len(encoded.input_ids)
+        lexical, cells = seq.lexical, seq.cells
+        last = self.mixing(seq.h, "model.language_model.hyper_connection_mixer.", final=True)
+        del seq.h
         torch.cuda.synchronize()
         # The head uses the sequence positions to index only the lexical rows
         # referenced by this request.
@@ -370,7 +436,7 @@ class _Classifier:
         y = linear(out, w[p + ("o_proj.weight" if full else "out_proj.weight")])
         self.k("inject", n, h, y, raw)
 
-    def mlp(self, i, h, base):
+    def _route(self, h, base):
         x, raw = self.mixing(h, base + "mlp_hyper_connection.")
         n = x.size(0)
         xb = x.bfloat16()
@@ -379,10 +445,26 @@ class _Classifier:
         routes = torch.empty((n, 8), device="cuda", dtype=torch.int32)
         rw = torch.empty((n, 8), device="cuda", dtype=torch.float32)
         self.k("route", n, linear(xb, w[p + "gate.weight"]), routes, rw)
-        routes = self.experts.stage_routes(routes)
+        return _Route(x, xb, raw, rw, routes)
+
+    def _shared_expert(self, x, xb, base):
+        p = base + "mlp."
+        w = self.w
         sh = p + "shared_expert."
         hidden = F.silu(F.linear(xb, w[sh + "gate_proj.weight"])) * F.linear(xb, w[sh + "up_proj.weight"])
         shared = linear(hidden, w[sh + "down_proj.weight"])
         gate = F.linear(x, w[p + "shared_expert_gate.weight"])
-        routed = self.experts.layer(i, xb, routes)
-        self.k("merge", n, routed, rw, shared, gate, raw, h)
+        return shared, gate
+
+    def mlp(self, layer, sequences, base, pool):
+        parts = [self._route(seq.h, base) for seq in sequences]
+        # Coalesce only the route IDs on their way to the CPU planner.
+        routes = parts[0].ids if pool is None else torch.cat([p.ids for p in parts])
+        host = self.experts.stage_routes(routes)
+        shared = [self._shared_expert(p.x, p.xb, base) for p in parts]
+        if pool is None:
+            outputs = [self.experts.layer(layer, parts[0].xb, host)]
+        else:
+            outputs = self.experts.shared_layer(layer, [p.xb for p in parts], host, pool)
+        for seq, part, (common, gate), routed in zip(sequences, parts, shared, outputs, strict=True):
+            self.k("merge", seq.h.size(0), routed, part.weights, common, gate, part.raw, seq.h)

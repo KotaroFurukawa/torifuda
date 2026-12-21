@@ -91,6 +91,8 @@ def batch(model, stream, output, size):
                     item["line"] = line
                 emit(output, item)
                 first_unsent += 1
+            # Release parsed image strings before reading the next group.
+            del rows, valid, request
     except BaseException:
         print(f"torifuda: batch output incomplete from line {first_unsent}", file=sys.stderr)
         raise

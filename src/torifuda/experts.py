@@ -1,4 +1,4 @@
-"""Run a single sequence in a fixed top-8 order, independent of cache hits."""
+"""Run each sequence in its own top-8 order, independent of weight reuse."""
 
 import ctypes as ct
 from dataclasses import dataclass
@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from .adaptive import Recent
 from .cpu import Share
 from .kernels import ptr
+from .protocol import CONTEXT
 from .system import MIN_FREE, Q4_CACHES, SetupError, cache_slots
 from .weights import EXPERT, STRIDE
 
@@ -98,7 +99,9 @@ class Experts:
         torch.cuda.synchronize()
         self.host = [torch.empty((self.tile, width), pin_memory=True, dtype=dtype) for _ in range(2)]
         self.dev = [torch.empty_like(t, device="cuda") for t in self.host]
-        self.maps = torch.empty(4096 * 8 * self.tile + 256 * 8, dtype=torch.int32, pin_memory=True)
+        # clef_plan pads each expert by at most 7 positions plus one index,
+        # independently for each of up to eight requests.
+        self.maps = torch.empty(CONTEXT * 8 * self.tile + 8 * 256 * 8, dtype=torch.int32, pin_memory=True)
         self.filled = [torch.cuda.Event() for _ in range(2)]
         self.used = [torch.cuda.Event() for _ in range(2)]
         self.serial = 0
@@ -114,14 +117,36 @@ class Experts:
             "optional_ooms": self.optional_ooms,
         }
 
-    def prepare(self, tokens):
+    def reset(self):
         self.uploaded = self.hits = self.active = self.fused = 0
         self.restored = self.promoted = 0
         self.share.reset()
+
+    def prepare(self, tokens):
+        self.reset()
         previous = self.status() if self.report else None
         self._prepare_recent(tokens)
         if self.report and previous != self.status():
             self.report(self.status())
+
+    def shared_pool(self, tokens):
+        """Start a standard Q4 group. Only the optional allocation may fall back."""
+        # The last inference joined the copy stream and completed all CPU work.
+        # Never drop the short cache while a reader can still reference it.
+        torch.cuda.synchronize()
+        self.recent = None
+        self.reason = "shared"
+        self.reset()
+        # Preserve 1 GiB of headroom plus 128 KiB/token for retained states.
+        # This is an admission estimate, not a guarantee against fragmentation.
+        required = 256 * STRIDE + RECENT_RESERVE + tokens * (128 << 10)
+        if room_for(required) < required:
+            return None
+        try:
+            return torch.empty((256, STRIDE), dtype=torch.uint8, device="cuda")
+        except torch.cuda.OutOfMemoryError:
+            self.optional_ooms += 1
+            return None
 
     def _prepare_recent(self, tokens):
         if tokens > 768:
@@ -207,7 +232,7 @@ class Experts:
         self.routed.record()
         return host
 
-    def native_plan(self, routes, cache):
+    def native_plan(self, routes, cache, start=0):
         if routes.is_cuda:
             routes = self.stage_routes(routes)
         if routes.dtype != torch.int32 or routes.shape[1:] != (8,):
@@ -220,13 +245,13 @@ class Experts:
             ct.c_void_p(cache.ctypes.data),
             ct.c_void_p(self.ordered.ctypes.data),
             ct.c_void_p(self.plan.ctypes.data),
-            ptr(self.maps),
+            ptr(self.maps[start:]),
         )
         if count < 1:
             raise RuntimeError("invalid expert routes")
         plans = []
         offset = 0
-        maps = self.maps.numpy()
+        maps = self.maps.numpy()[start:]
         for first, size, width, hit in self.plan[:count].tolist():
             end = offset + size * width
             pos = maps[offset:end].reshape(size, width)
@@ -241,6 +266,35 @@ class Experts:
         while rows > 1 and first[rows // 2] < 0:
             rows //= 2
         return rows
+
+    def _project(self, x, output, pos, rows, data, index, slot, stream):
+        size = pos.size(0)
+        if self.q4:
+            # One tile on the compute stream, after transfer / cache assembly.
+            # Both the short and long paths see the same rounded BF16 rows.
+            unpacked = torch.empty((size, EXPERT), dtype=torch.bfloat16, device="cuda")
+            self.k("unpack4", size, data, index, unpacked)
+            data, index = unpacked, None
+        if rows:
+            gu = torch.empty((size, rows, 1024), device="cuda", dtype=torch.bfloat16)
+            self.k.small(data, index, pos, x, gu, False, rows)
+            gate, up = gu.chunk(2, dim=2)
+            self.k.small(data, index, pos, F.silu(gate) * up, output, True, rows)
+            # The second projection still reads the BF16 device tile.
+            if slot is not None:
+                self.used[slot].record(stream)
+            self.fused += size
+            return
+        weights = data.index_select(0, index) if index is not None else data
+        gu = weights[:, : 2**21].view(size, 1024, 2048)
+        down = weights[:, 2**21 :].view(size, 2048, 512)
+        rows = torch.empty((*pos.shape, 2048), dtype=x.dtype, device="cuda")
+        self.k("take", pos.numel(), pos, x, rows)
+        gate, up = torch.bmm(rows, gu.transpose(1, 2)).chunk(2, dim=2)
+        y = torch.bmm(F.silu(gate) * up, down.transpose(1, 2))
+        if slot is not None:
+            self.used[slot].record(stream)
+        self.k("scatter", pos.numel(), pos, y, output)
 
     def layer(self, layer, x, routes):
         n = x.size(0)
@@ -317,34 +371,7 @@ class Experts:
         output = torch.empty((n * 8, 2048), device="cuda", dtype=torch.float32)
 
         def apply(i, data, slot=None, index=None):
-            pos = positions[i]
-            size, rows = pos.shape[0], sizes[i]
-            if self.q4:
-                # One tile on the compute stream, after transfer / cache assembly.
-                # Both the short and long paths see the same rounded BF16 rows.
-                unpacked = torch.empty((size, EXPERT), dtype=torch.bfloat16, device="cuda")
-                self.k("unpack4", size, data, index, unpacked)
-                data, index = unpacked, None
-            if rows:
-                gu = torch.empty((size, rows, 1024), device="cuda", dtype=torch.bfloat16)
-                self.k.small(data, index, pos, x, gu, False, rows)
-                gate, up = gu.chunk(2, dim=2)
-                self.k.small(data, index, pos, F.silu(gate) * up, output, True, rows)
-                # The second projection still reads the BF16 device tile.
-                if slot is not None:
-                    self.used[slot].record(stream)
-                self.fused += size
-                return
-            weights = data.index_select(0, index) if index is not None else data
-            gu = weights[:, : 2**21].view(size, 1024, 2048)
-            down = weights[:, 2**21 :].view(size, 2048, 512)
-            rows = torch.empty((*pos.shape, 2048), dtype=x.dtype, device="cuda")
-            self.k("take", pos.numel(), pos, x, rows)
-            gate, up = torch.bmm(rows, gu.transpose(1, 2)).chunk(2, dim=2)
-            y = torch.bmm(F.silu(gate) * up, down.transpose(1, 2))
-            if slot is not None:
-                self.used[slot].record(stream)
-            self.k("scatter", pos.numel(), pos, y, output)
+            self._project(x, output, positions[i], sizes[i], data, index, slot, stream)
 
         def cached(j):
             i, cache = ready[j]
@@ -377,3 +404,84 @@ class Experts:
         if share is not None:
             share.finish(self.k, output)
         return output
+
+    def _shared_plan(self, layer, routes, lengths):
+        # Pool slots start with the base cache in its original order. Assign
+        # new rows on first use. Only the staging order depends on other inputs.
+        slots = self.indices[layer].copy()
+        base = int(np.count_nonzero(slots >= 0))
+        missing = []
+        first_count = 0
+        jobs = [[] for _ in range(256 // self.tile + 1)]
+        offset = start = 0
+        maps = self.maps.numpy()
+        for seq, n in enumerate(lengths):
+            plans, width = self.native_plan(routes[start : start + n], slots, offset)
+            start += n
+            count = sum(len(g.experts) for g in plans)
+            self.active += count
+            ids = self.ordered[:count]
+            if seq == 0:
+                first_count = count
+            new = ids[slots[ids] < 0]
+            begin = base + len(missing)
+            slots[new] = np.arange(begin, begin + len(new))
+            missing.extend(new.tolist())
+            self.hits += count - len(new)
+
+            # One clef_plan per request, with local positions, widths and
+            # small-row decisions. Only its source indices refer to the pool.
+            index = offset + width
+            maps[index : index + count] = slots[ids]
+            for g in plans:
+                size, cols = g.positions.shape
+                rows = self.small_rows(g.positions[0], n)
+                last = int(maps[index : index + size].max())
+                # Independent tiles can run as soon as their last row arrives.
+                ready = 0 if last < base else 1 + (last - base) // self.tile
+                jobs[ready].append((seq, offset, size, cols, rows, index))
+                offset += g.positions.size
+                index += size
+            offset = index
+        metadata = self.maps[:offset].cuda(non_blocking=True)
+        prime = min(first_count, self.slots) if not base else 0
+        return base, prime, np.asarray(missing, dtype=np.int32), metadata, jobs
+
+    def shared_layer(self, layer, xs, routes, pool):
+        """Reuse packed rows in this layer; project and scatter per input."""
+        lengths = [x.size(0) for x in xs]
+        base, prime, missing, metadata, jobs = self._shared_plan(layer, routes, lengths)
+        stream = torch.cuda.current_stream()
+        # The last routing fence has joined all previous pool readers.
+        # Also fence allocator reuse before writing from the copy stream.
+        self.copy.wait_stream(stream)
+        if base:
+            pool[:base].copy_(self.cache[layer, :base])
+        outputs = [torch.empty((n * 8, 2048), device="cuda", dtype=torch.float32) for n in lengths]
+        filled = None
+        for k, work in enumerate(jobs):
+            if filled is not None:
+                stream.wait_event(filled)
+            # The next PCIe transfer overlaps the projections already ready.
+            start = k * self.tile
+            ids = missing[start : start + self.tile]
+            if len(ids):
+                slot = self.serial % len(self.host)
+                self.serial += 1
+                filled = self.filled[slot]
+                filled.synchronize()
+                dest = pool[base + start : base + start + len(ids)]
+                self.transfer(layer, ids, self.host[slot][: len(ids)], dest, 4)
+                filled.record(self.copy)
+            for seq, off, size, cols, rows, index in work:
+                pos = metadata[off : off + size * cols].view(size, cols)
+                self._project(
+                    xs[seq], outputs[seq], pos, rows, pool, metadata[index : index + size], None, stream
+                )
+            if not len(ids):
+                break
+        if prime:
+            # Match the first standalone decision even on a cold batch.
+            self.cache[layer, :prime].copy_(pool[:prime])
+            self.indices[layer, missing[:prime]] = np.arange(prime)
+        return outputs

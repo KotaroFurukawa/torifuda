@@ -760,3 +760,92 @@ class LifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "closed"):
                     call(arg)
         self.check_released()
+
+    def test_q4_pool_allocation_boundary(self):
+        e = importlib.import_module("torifuda.experts")
+        expert = e.Experts.__new__(e.Experts)
+        expert.recent = object()
+        expert.optional_ooms = 0
+        expert.share = Mock(job=None)
+        expert.requested = "standard"
+        expert.q4 = True
+        expert.reset = Mock()
+        cuda = e.torch.cuda
+        cuda.OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
+        with patch.object(e, "room_for", return_value=0), patch.object(e.torch, "empty") as create:
+            self.assertIsNone(expert.shared_pool(4096))
+            self.assertIsNone(expert.recent)
+            create.assert_not_called()
+        with patch.object(e, "room_for", return_value=3 << 30), patch.object(e.torch, "empty") as create:
+            create.side_effect = cuda.OutOfMemoryError()
+            self.assertIsNone(expert.shared_pool(1024))
+            self.assertEqual(expert.optional_ooms, 1)
+            create.side_effect = RuntimeError("CUDA")
+            with self.assertRaisesRegex(RuntimeError, "CUDA"):
+                expert.shared_pool(1024)
+            create.side_effect = None
+            self.assertIs(expert.shared_pool(1024), create.return_value)
+            self.assertEqual(create.call_args.args[0], (256, 1769472))
+
+    def test_ordered_token_groups_and_serial_fallback(self):
+        from torifuda.protocol import Invalid
+
+        def encode(schema, processor, n):
+            if n > 4096:
+                raise Invalid("too_many_tokens")
+            return SimpleNamespace(input_ids=range(n)), [], []
+
+        with (
+            self.runtime.classifier(self.root, format="q4") as model,
+            patch.object(self.runtime.inputs, "encode", side_effect=encode),
+        ):
+            model.experts.shared_pool = Mock(return_value=None)
+            reply = model.decide_many([768, 769, 4097, 2559, 3177, 9, 4096, 1])
+            self.assertEqual(reply, [{"ok": True}] * 2 + [{"error": "too_many_tokens"}] + [{"ok": True}] * 5)
+            self.assertEqual([c.args for c in model.experts.shared_pool.call_args_list], [(4096,), (3186,)])
+            self.assertEqual(self.events.count("infer"), 7)
+            model.experts.shared_pool.side_effect = RuntimeError("CUDA")
+            with self.assertRaisesRegex(RuntimeError, "CUDA"):
+                model.decide_many([10, 10])
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                model.decide({})
+        self.check_released()
+
+    def test_shared_failure_clears_retained_pool_and_never_retries(self):
+        def allocate(_):
+            pool = Resource()
+            self.refs.append(weakref.ref(pool))
+            return pool
+
+        def fail(items, pool):
+            self.assertEqual(len(items), 2)
+            self.assertIs(pool, self.refs[-1]())
+            raise RuntimeError("merge failed")
+
+        with self.runtime.classifier(self.root, format="q4") as model:
+            model.experts.shared_pool = allocate
+            model._run = fail
+            self.runtime.inputs.encode = lambda *args: (SimpleNamespace(input_ids=[1]), [], [])
+            try:
+                model.decide_many([{}, {}])
+            except RuntimeError as exc:
+                retained = exc
+                self.assertEqual(str(exc), "merge failed")
+                self.assertIsNotNone(self.refs[-1]())
+            else:
+                self.fail("silent retry")
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                model.decide_many([{}])
+        self.assertNotIn("infer", self.events)
+        self.assertIsNotNone(retained.__traceback__)
+        self.check_released()
+
+    def test_singleton_and_nonstandard_caches_use_single_inference(self):
+        for cache in ("large-base", "large-recent", "standard"):
+            with self.runtime.classifier(self.root, format="q4", expert_cache=cache) as model:
+                model.experts.shared_pool = Mock(side_effect=AssertionError("unexpected sharing"))
+                self.assertEqual(model.decide_many([{}]), [model.decide({})])
+                if cache != "standard":
+                    self.assertEqual(model.decide_many([{}, {}]), [{"ok": True}] * 2)
+                model.experts.shared_pool.assert_not_called()
+        self.assertEqual(self.live_at_clear, [0, 0, 0])

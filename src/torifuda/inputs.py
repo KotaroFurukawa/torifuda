@@ -87,11 +87,17 @@ def positions(ids, dims):
     return torch.from_numpy(pos)
 
 
+def resize(image, dims):
+    h, w = dims
+    size = (32 * w, 32 * h)
+    return image if image.size == size else image.resize(size, Image.Resampling.BICUBIC)
+
+
 def patches(weights, image, dims):
     # Qwen4 vision tower. Keep the patch/merge order used by Strata's
     # ling32_vision.cpp, with BF16 linear layers and CUDA SDPA.
     h, w = dims
-    im = image.resize((32 * w, 32 * h), Image.Resampling.BICUBIC)
+    im = resize(image, dims)
     rgb = torch.from_numpy(np.array(im)).cuda().float().div_(127.5).sub_(1)
     pixels = rgb.view(h, 2, 16, w, 2, 16, 3).permute(0, 3, 1, 4, 6, 2, 5)
     pixels = pixels.reshape(-1, 3, 1, 16, 16).expand(-1, -1, 2, -1, -1)
