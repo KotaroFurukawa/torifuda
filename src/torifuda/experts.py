@@ -142,11 +142,11 @@ class Experts:
             self.recent = None
             self.reason = None
             self.reset()
-        pool, reason = self._allocate_pool(tokens, recent)
+        pool, reason = self._allocate_pool(tokens)
         self.reason = "shared" if pool is not None and not recent else reason
         return pool
 
-    def _allocate_pool(self, tokens, recent):
+    def _allocate_pool(self, tokens):
         # Preserve 1 GiB of headroom plus 128 KiB/token for retained states.
         # This is an admission estimate, not a guarantee against fragmentation.
         reserve = RECENT_RESERVE + tokens * (128 << 10)
@@ -158,7 +158,7 @@ class Experts:
         except torch.cuda.OutOfMemoryError:
             self.optional_ooms += 1
             return None, "shared_oom"
-        if recent and torch.cuda.mem_get_info()[0] < reserve:
+        if torch.cuda.mem_get_info()[0] < reserve:
             del pool
             torch.cuda.empty_cache()
             return None, "shared_headroom"

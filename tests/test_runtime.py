@@ -887,6 +887,7 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "CUDA"):
                 expert.shared_pool(1024)
             create.side_effect = None
+            cuda.mem_get_info.return_value = (3 << 30, 0)
             self.assertIs(expert.shared_pool(1024), create.return_value)
             self.assertEqual(create.call_args.args[0], (256, 1769472))
 
@@ -1116,9 +1117,7 @@ class LifecycleTests(unittest.TestCase):
     def test_sharing_reason_during_fallback_then_single_then_shared(self):
         for profile in ("standard", "large-recent"):
             large = profile == "large-recent"
-            reasons = ["shared_space", "shared_oom"]
-            if large:
-                reasons.append("shared_headroom")
+            reasons = ["shared_space", "shared_oom", "shared_headroom"]
             for reason in reasons:
                 with self.subTest(profile=profile, reason=reason), self.batch_cache(profile) as (m, e, seen):
                     self.assertNotIn("sharing", m.cache_status)
@@ -1198,6 +1197,42 @@ class LifecycleTests(unittest.TestCase):
             m.decide_many([8])
             self.assertIsNone(m.cache_status["reason"])
             self.assertNotIn("sharing", m.cache_status)
+
+    def test_standard_pool_headroom_before_inference(self):
+        with self.batch_cache("standard") as (m, e, seen):
+            reserve = e.RECENT_RESERVE + (4096 << 17)
+            required = reserve + (432 << 20)
+            cuda = e.torch.cuda
+            pools = []
+
+            def allocate(*args, **kwargs):
+                pool = Resource()
+                pools.append(weakref.ref(pool))
+                return pool
+
+            with (
+                patch.object(e.torch, "empty", allocate),
+                patch.object(cuda, "empty_cache", lambda: self.assertIsNone(pools[-1]())),
+                patch.object(
+                    cuda,
+                    "mem_get_info",
+                    side_effect=[(n, 0) for n in (required, reserve - 1, required, reserve)],
+                ) as read,
+            ):
+                m.decide_many([3328, 768])
+                self.assertEqual(
+                    seen, [([3328], False, "shared_headroom"), ([768], False, "shared_headroom")]
+                )
+                self.assertEqual(m.cache_status["recent"], 16)
+                self.assertEqual(m.cache_status["optional_ooms"], 0)
+                self.assertEqual(m.cache_status["sharing"], ["shared_headroom"])
+                m.decide_many([3328, 768])
+                self.assertEqual(read.call_count, 4)
+                self.assertEqual(seen[-1], ([3328, 768], True, "shared"))
+                self.assertEqual(m.cache_status["sharing"], ["shared"])
+                self.assertEqual(m.cache_status["recent"], 0)
+                self.assertEqual(len(pools), 2)
+                self.assertIsNone(pools[-1]())
 
     def test_recent_pool_admission_preserves_cache(self):
         e = importlib.import_module("torifuda.experts")
