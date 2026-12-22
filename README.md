@@ -6,14 +6,16 @@ English · [日本語](README.ja.md)
 
 **v0.2.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
-This development branch adds GPU and model consent diagnostics to the v0.2.0 pre-release. It also enables experimental RTX 4090 support. The published v0.2.0 rejects capability 8.9. Earlier RTX 4090 results used an independently patched v0.2.0. This branch still needs testing on that GPU.
+This development branch adds GPU and model consent diagnostics and accepts compute capability 8.9 experimentally. The published v0.2.0 rejects 8.9.
+
+Tests on one RTX 4090 used an existing 86-real build and verified standalone Q4 weights. At `065d231`, all 132 `large-base` inputs and 339 candidate probabilities matched standard Q4 on that GPU. At `564fe84`, standard Q4 and the 76-slot `large-recent` profile also shared transfers. We tested subsequent transfer fixes on an RTX 3060. The 128-slot profile and 76-slot sharing still need retesting on the 4090. These runs do not establish performance, fresh builds, conversion or BF16 on the 4090, or support for other 8.9 devices.
 
 ## Before downloading weights
 
 | Requirement | Tested configuration and limits |
 |---|---|
 | System | Linux x86-64 with AVX2 and FMA. Tested on a Xeon Silver 4108 with AVX-512. About 93 GiB of RAM on the test machine. Minimum RAM is unknown. |
-| GPU | One visible GPU with compute capability 8.6 or 8.9 (experimental). Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. Other models are untested. Leave the GPU idle. |
+| GPU | One visible GPU with compute capability 8.6 or 8.9 (experimental). Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. See the RTX 4090 limits above. Other models are untested. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
 | Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. The development CLI and Python interfaces also handle [multiple inputs](#classify-several-inputs-together). No Q8 weights, video, multiple images per input or text generation. |
@@ -265,7 +267,7 @@ The `torifuda-q4-v1` manifest records the model, revision, layout, sizes and SHA
 ### Expert cache at startup
 
 `decide`, `batch` and `serve` accept `--expert-cache standard|large-base|large-recent`. Python accepts
-`classifier(Path(source), format="q4", expert_cache="large-base")`. Restart to change it.
+`classifier(Path(source), format="q4", expert_cache="standard")`. Restart to change it.
 BF16 allows only `standard` (20 base slots and 5 optional slots per layer).
 
 | Q4 choice | Base | Optional, up to 768 tokens |
@@ -274,9 +276,18 @@ BF16 allows only `standard` (20 base slots and 5 optional slots per layer).
 | `large-base` | 128 | 16 |
 | `large-recent` | 68 | 76 |
 
+**Use `standard` for routine work.** You can explicitly select `large-base` for testing.
+The 128 slots are a per-layer capacity. The first valid input fixes up to 128 rows in each layer
+in expert selection order. If it selects 90 rows, the other 38 slots stay empty. Later requests
+neither fill those gaps nor replace base rows during that classifier's lifetime.
+Up to 16 separate slots update on short inputs and are released at 769 tokens or more.
+Even in a batch this profile processes one request at a time without sharing transfers.
+
 Both experiments add 4,050 MiB across 40 layers when fully allocated. Use `standard` on a 12 GiB GPU.
 `large-base` requires 15,314 MiB free at startup and 12,736 MiB before allocating the base, including
-4,096 MiB for staging, images and long inputs. It stops if space is insufficient.
+4,096 MiB for staging, images and long inputs. Startup fails if space is insufficient, including
+if less than 4,096 MiB remains just after allocation.
+
 `large-recent` checks for a 5,130 MiB block plus 1,024 MiB free. It can fall back to 16 or zero
 optional slots. With 16, Torifuda keeps those slots across short inputs, even if space returns.
 With zero, it retries on the next short input. Long inputs release the optional cache. For example,
@@ -610,6 +621,15 @@ The `decline` case simulates insufficient space. The next case, `retry`, restore
 Look for `skipped` when the control is unavailable and `unshared` for unforced fallbacks and their reasons.
 With `--require-sharing`, any unforced fallback in a Q4 group fails the test.
 The large-cache example omits that flag because a 12 GiB card can drop to 16 slots.
+
+For the experimental 128-slot check only, use a GPU with enough free space. This compares
+standard Q4 singles with singles on a fresh 128-slot classifier, then checks that each valid
+input goes through all 40 layers individually with both batch APIs. Expect `serial`.
+The test rejects `--require-sharing` for this profile.
+
+```bash
+uv run --frozen --offline python tests/batch_smoke.py "$CLEF2_Q4" --format q4 --expert-cache large-base
+```
 
 ### Further checks
 
