@@ -20,7 +20,7 @@ REVERIFY = (
 )
 CONSENT = (
     "Review joint_schema_model.py. Only if you trust it, add --trust-model-code "
-    "to verify, decide, serve or pack-q4"
+    "to verify, decide, batch, serve or pack-q4"
 )
 
 

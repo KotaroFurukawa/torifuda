@@ -555,7 +555,7 @@ class VerificationTests(unittest.TestCase):
         verify.verify(self.root)
         with self.assertRaisesRegex(SetupError, "trust-model-code") as denied:
             verify.authorize(self.root)
-        for step in ("Review joint_schema_model.py", "verify", "decide", "serve", "pack-q4"):
+        for step in ("Review joint_schema_model.py", "verify", "decide", "batch", "serve", "pack-q4"):
             self.assertIn(step, str(denied.exception))
         self.assertEqual(verify.authorize(self.root, True), self.root)
         self.assertEqual(verify.authorize(self.root), self.root)
@@ -568,6 +568,20 @@ class VerificationTests(unittest.TestCase):
             verify.authorize(self.root, True)
         with self.assertRaises(SetupError):
             verify.verify(self.root, True)
+
+    def test_missing_or_stale_verification_is_not_a_consent_prompt(self):
+        with self.assertRaises(SetupError) as missing:
+            verify.authorize(self.root)
+        self.assertEqual(str(missing.exception), verify.REVERIFY)
+        verify.verify(self.root)
+        path = verify.receipt(self.root)
+        stale = dict(json.loads(path.read_bytes()), revision="previous")
+        path.write_text(json.dumps(stale))
+        for trust in (False, True):
+            with self.assertRaises(SetupError) as denied:
+                verify.authorize(self.root, trust)
+            self.assertEqual(str(denied.exception), verify.REVERIFY)
+            self.assertEqual(json.loads(path.read_bytes()), stale)
 
     @patch.object(sys, "pycache_prefix", None)
     def test_schema_ignores_valid_unchecked_bytecode(self):
