@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .adaptive import Recent
+from .adaptive import Recent, RecentBatch
 from .cpu import Share
 from .kernels import ptr
 from .protocol import CONTEXT
@@ -101,7 +101,9 @@ class Experts:
         self.dev = [torch.empty_like(t, device="cuda") for t in self.host]
         # clef_plan pads each expert by at most 7 positions plus one index,
         # independently for each of up to eight requests.
-        self.maps = torch.empty(CONTEXT * 8 * self.tile + 8 * 256 * 8, dtype=torch.int32, pin_memory=True)
+        # Reserve one more index per possible recent row for batch writeback.
+        capacity = CONTEXT * 8 * self.tile + 8 * 256 * 8 + self.short_slots
+        self.maps = torch.empty(capacity, dtype=torch.int32, pin_memory=True)
         self.filled = [torch.cuda.Event() for _ in range(2)]
         self.used = [torch.cuda.Event() for _ in range(2)]
         self.serial = 0
@@ -405,13 +407,15 @@ class Experts:
             share.finish(self.k, output)
         return output
 
-    def _shared_plan(self, layer, routes, lengths):
+    def _shared_plan(self, layer, routes, lengths, recent=None):
         # Pool slots start with the base cache in its original order. Assign
         # new rows on first use. Only the staging order depends on other inputs.
         slots = self.indices[layer].copy()
         base = int(np.count_nonzero(slots >= 0))
+        if recent is not None:
+            base = recent.include(slots, base)
         missing = []
-        first_count = 0
+        prime = 0
         jobs = [[] for _ in range(256 // self.tile + 1)]
         offset = start = 0
         maps = self.maps.numpy()
@@ -421,8 +425,10 @@ class Experts:
             count = sum(len(g.experts) for g in plans)
             self.active += count
             ids = self.ordered[:count]
-            if seq == 0:
-                first_count = count
+            if seq == 0 and not base:
+                prime = min(count, self.slots)
+            if recent is not None:
+                recent.advance(ids, self.tile, prime if seq == 0 else 0)
             new = ids[slots[ids] < 0]
             begin = base + len(missing)
             slots[new] = np.arange(begin, begin + len(new))
@@ -443,20 +449,30 @@ class Experts:
                 offset += g.positions.size
                 index += size
             offset = index
+        if recent is not None:
+            restored, promoted = recent.finish(slots, maps[offset:])
+            self.restored += restored
+            self.promoted += promoted
+            offset += recent.write
         metadata = self.maps[:offset].cuda(non_blocking=True)
-        prime = min(first_count, self.slots) if not base else 0
         return base, prime, np.asarray(missing, dtype=np.int32), metadata, jobs
 
     def shared_layer(self, layer, xs, routes, pool):
         """Reuse packed rows in this layer; project and scatter per input."""
         lengths = [x.size(0) for x in xs]
-        base, prime, missing, metadata, jobs = self._shared_plan(layer, routes, lengths)
+        recent = None
+        if self.recent is not None:
+            recent = RecentBatch(self.recent, layer, self.indices[layer])
+        prefix, prime, missing, metadata, jobs = self._shared_plan(layer, routes, lengths, recent)
         stream = torch.cuda.current_stream()
         # The last routing fence has joined all previous pool readers.
         # Also fence allocator reuse before writing from the copy stream.
         self.copy.wait_stream(stream)
+        base = prefix - recent.live if recent is not None else prefix
         if base:
             pool[:base].copy_(self.cache[layer, :base])
+        if recent is not None and recent.live:
+            pool[base:prefix].copy_(self.recent.data[layer, : recent.live])
         outputs = [torch.empty((n * 8, 2048), device="cuda", dtype=torch.float32) for n in lengths]
         filled = None
         for k, work in enumerate(jobs):
@@ -470,7 +486,7 @@ class Experts:
                 self.serial += 1
                 filled = self.filled[slot]
                 filled.synchronize()
-                dest = pool[base + start : base + start + len(ids)]
+                dest = pool[prefix + start : prefix + start + len(ids)]
                 self.transfer(layer, ids, self.host[slot][: len(ids)], dest, 4)
                 filled.record(self.copy)
             for seq, off, size, cols, rows, index in work:
@@ -484,4 +500,9 @@ class Experts:
             # Match the first standalone decision even on a cold batch.
             self.cache[layer, :prime].copy_(pool[:prime])
             self.indices[layer, missing[:prime]] = np.arange(prime)
+        if recent is not None and recent.write:
+            # All transfers have joined. Projections and the final gather
+            # run in order on the compute stream, before the next layer.
+            target = self.recent.data[layer, : recent.write]
+            torch.index_select(pool, 0, metadata[-recent.write :], out=target)
         return outputs

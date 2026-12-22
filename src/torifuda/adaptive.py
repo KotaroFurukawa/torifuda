@@ -55,3 +55,43 @@ class Recent:
         for row, slot in promote:
             self.data[layer, slot].copy_(data[row])
             self.residents[layer, slot] = experts[row]
+
+
+class RecentBatch:
+    """Advance the serial policy while keeping the layer-entry rows immutable."""
+
+    def __init__(self, recent, layer, base):
+        self.recent = recent
+        self.layer = layer
+        self.base = base.copy()
+        self.residents = recent.residents[layer]
+        self.before = self.residents.copy()
+        self.used = np.zeros(256, dtype=bool)
+        # Promotions take free slots in order. Live slots form a dense prefix.
+        self.live = int(np.count_nonzero(self.before >= 0))
+        self.write = 0
+
+    def include(self, slots, start):
+        ids = self.before[: self.live]
+        slots[ids] = np.arange(start, start + self.live)
+        return start + self.live
+
+    def advance(self, ordered, tile, prime):
+        # A cold first request alone chooses the permanent rows, even if
+        # it sees fewer experts than there are slots. Never promote these.
+        if prime:
+            self.base[ordered[:prime]] = np.arange(prime)
+        self.used[ordered] = True
+        _, promotions = self.recent.plan(self.layer, ordered, tile, prime, self.base)
+        for group, updates in promotions.items():
+            for row, slot in updates:
+                self.residents[slot] = ordered[group * tile + row]
+
+    def finish(self, slots, maps):
+        # All final IDs are in the snapshot or in the union of transfers.
+        # Append the gather indices to the existing pinned routing metadata.
+        changes = int(np.count_nonzero(self.before != self.residents))
+        if changes:
+            self.write = int(np.count_nonzero(self.residents >= 0))
+            maps[: self.write] = slots[self.residents[: self.write]]
+        return int(self.used[self.before[: self.live]].sum()), changes
