@@ -306,7 +306,7 @@ is the requested optional capacity.
   slots and `reason=null`. A group that switches to sequential execution keeps its original reason
   even if capacity changes during recovery. A subsequent independent short input with full capacity
   clears the reason. Both profiles can report `shared_space` before allocation or `shared_oom` on
-  allocation. Only `large-recent` checks `shared_headroom` after allocation. If 76 slots were
+  allocation. Both report `shared_headroom` if too little space remains after allocation. If 76 slots were
   unavailable, `sharing` records the short-cache reason instead.
 
 ### Python startup
@@ -455,6 +455,10 @@ Some native errors can terminate the entire process. Even the ordinary attention
 
 When an exception reaches Python, leave the `with` block. Python preserves the first exception and records failed cleanup steps in `__notes__`. The CLI reports these steps on stderr. A shutdown failure alone gives exit code 1. After interrupted initialization you can reopen in the same process if work has drained and release was confirmed. Torifuda refuses to reopen if synchronization or cleanup is uncertain. On a restart request or CUDA fault, exit the old process, check with `nvidia-smi` that its PID is gone and memory is free, then run `doctor --runtime-only` in a fresh process before starting again.
 
+If inference stops after submitting a copy, the classifier holds the transfer buffers through
+shutdown synchronization. Clearing exception frames does not make that classifier reusable.
+If synchronization fails, buffers for outstanding transfers may remain allocated until the process exits.
+
 ## Classify several inputs together
 
 The development branch adds `batch` and `decide_many` for 1–8 independent inputs at a time. These interfaces are unavailable in the published v0.2.0. Questions within one input stay together. Each input has its own context. The same build, verified weights, consent to run model code and dedicated GPU requirements apply. This example uses a verified Q4 directory and writes `inputs.jsonl` in the working directory.
@@ -507,6 +511,10 @@ Pass `decide_many` or `classify_many` a list of 1–8 request dictionaries. The 
 An input above 4,096 tokens including its image gets `too_many_tokens`. If only the sum exceeds the limit, the runtime splits the group in order. A single input or a one-item tail uses the usual single path.
 
 With the standard Q4 cache, groups with at least two valid inputs after splitting try to share expert weight transfers within each layer. The 68 base slots stay in place. Torifuda releases the 16 optional short-input slots and uses 432 MiB for one layer. The next short single input restores those slots if space allows. BF16 and Q4 `large-base` run sequentially. Groups that cannot reserve the shared buffer also run sequentially. Torifuda never retries a GPU failure during inference.
+
+Both standard and `large-recent` check free VRAM before and just after allocating the shared buffer.
+If less than 1,024 MiB plus 128 KiB per token in the group remains, Torifuda releases the buffer
+before inference and runs the group sequentially. Free space can change during inference.
 
 ### Combine the short cache and shared transfers on a large GPU (development build)
 
@@ -577,6 +585,33 @@ and repeated decisions with the optional cache disabled and with a simulated
 allocation failure. The normal test also works when no extra slots are available.
 On a dedicated setup with sufficient VRAM, add `--require-extra` to require the
 return of 5 BF16 or 16 Q4 slots on a short request after 4,096 tokens.
+
+### Optional GPU regression test for batches
+
+Run from the source root after building and verifying the weights with consent. Use the lines
+for the formats you have. Set `CLEF2_Q4` to the standalone Q4 directory and `CLEF2_SRC` to the BF16 source.
+
+```bash
+uv run --frozen --offline python tests/batch_smoke.py "$CLEF2_Q4" --format q4 --require-sharing
+uv run --frozen --offline python tests/batch_smoke.py "$CLEF2_Q4" --format q4 --expert-cache large-recent
+uv run --frozen --offline python tests/batch_smoke.py "$CLEF2_SRC" --format bf16
+```
+
+The test compares `classify_many` and `decide_many` with single requests on the same GPU,
+precision and cache profile. It covers groups of two and eight, a partial group with an invalid
+input, text, the bundled red image, a synthetic blue image and a return from 769 to 768 tokens.
+Each row reports successful inputs (`valid`), individual `errors`, `questions` and the count
+of unrounded candidate probabilities compared bit for bit (`fp32`). For `decide_many` the
+test observes these probabilities internally.
+
+`path=shared` requires all 40 layers and actual transfers into the same pool.
+`fallback` indicates sequential recovery and `serial` covers single requests and BF16.
+The `decline` case simulates insufficient space. The next case, `retry`, restores normal admission.
+Look for `skipped` when the control is unavailable and `unshared` for unforced fallbacks and their reasons.
+With `--require-sharing`, any unforced fallback in a Q4 group fails the test.
+The large-cache example omits that flag because a 12 GiB card can drop to 16 slots.
+
+### Further checks
 
 For the GPU failure tests without weights, follow the build instructions in [native_lifecycle.cpp](tests/native_lifecycle.cpp) and run `"$BUILD/lifecycle"`. Set `BUILD` to the absolute path under `build/` selected by `directory` in `build/native.json`. The test executable simulates CUDA failures and checks rollback and reinitialization. Set `CUDART` to the absolute file path in `cuda.library` in `build/native.json`.
 
