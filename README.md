@@ -4,11 +4,11 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 English · [日本語](README.ja.md)
 
-**v0.2.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
+**v0.3.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
-This development branch adds GPU and model consent diagnostics and accepts compute capability 8.9 experimentally. The published v0.2.0 rejects 8.9.
+For inputs you already have, try [CLI or Python batches](#classify-several-inputs-together). On the RTX 3060 12 GiB, start with standard Q4 and four inputs. Use a single decision when the first reply matters most. HTTP accepts one input with one or more questions per request.
 
-Tests on one RTX 4090 used an existing 86-real build and verified standalone Q4 weights. At `065d231`, all 132 `large-base` inputs and 339 candidate probabilities matched standard Q4 on that GPU. At `564fe84`, standard Q4 and the 76-slot `large-recent` profile also shared transfers. We tested subsequent transfer fixes on an RTX 3060. The 128-slot profile and 76-slot sharing still need retesting on the 4090. These runs do not establish performance, fresh builds, conversion or BF16 on the 4090, or support for other 8.9 devices.
+Torifuda now accepts compute capability 8.9 experimentally. On one RTX 4090 with an existing `86-real` build and standalone Q4, development revision `3546455` ran `large-base` sequentially and shared transfers with 76 short slots in `large-recent`, including after a long input. All 80 decisions and 190 unrounded probabilities matched single decisions with the standard cache on that card. Fresh builds, conversion and BF16 on the 4090 remain untested, as do other 8.9 devices. These tests do not establish 4090 performance or identical answers across GPUs.
 
 ## Before downloading weights
 
@@ -18,7 +18,7 @@ Tests on one RTX 4090 used an existing 86-real build and verified standalone Q4 
 | GPU | One visible GPU with compute capability 8.6 or 8.9 (experimental). Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. See the RTX 4090 limits above. Other models are untested. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
-| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. The development CLI and Python interfaces also handle [multiple inputs](#classify-several-inputs-together). No Q8 weights, video, multiple images per input or text generation. |
+| Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. The CLI and Python interfaces also handle [multiple inputs](#classify-several-inputs-together). No Q8 weights, video, multiple images per input or text generation. |
 
 The classifier uses local files and CPU memory. Keep the selected model directory available throughout inference. The CLI never fetches a model. Large reads at startup and between requests can be slow. Accuracy, sustained operation and performance across machines have not been established. Have a person review important decisions.
 
@@ -34,6 +34,29 @@ nvidia-smi --query-gpu=index,name,compute_cap,memory.free --format=csv
 
 Ubuntu 22.04 ships CMake 3.22.x. Put CMake 3.24 or later first on `PATH`. If Python 3.12 is missing, use `uv python install 3.12` and leave the system Python in place. The test host ran Ubuntu 24.04 with a custom Linux 7.4.0-rc2 kernel and glibc 2.39. We have not run the full procedure on Ubuntu 22.04.
 
+## Upgrade from v0.2.0
+
+Keep your weights and local edits. The model revision and pack format are unchanged.
+You can reuse either the original BF16 directory or the standalone Q4 pack without converting it again.
+
+1. Stop the old process and check that it released the GPU. Prepare [the source](#get-the-source)
+   for 0.3.0 in a new directory. Follow [the build steps](#build-torifuda) for your source layout,
+   including `uv sync --locked`, `doctor`, `build` and `doctor --runtime-only`.
+2. Set `CLEF2_SRC` or `CLEF2_Q4` to the existing directory. Review `joint_schema_model.py`.
+   If you trust it, run just the verification line for each format you use.
+
+```bash
+uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --format bf16 --trust-model-code
+uv run --frozen --offline torifuda verify --source "$CLEF2_Q4" --format q4 --trust-model-code
+```
+
+3. Check for 50 verified files for BF16 or 59 for Q4 and `"trust_model_code": true`.
+   Restart with your usual `decide`, Python or [HTTP](HTTP.md) command.
+   BF16, automatic CPU selection and the standard cache are still the defaults. Request Q4 explicitly.
+4. Allow the new `gpu` and `expert_cache` fields in the one-time `ready` message on stderr.
+   Keep draining both output streams. For the effective cache after a call, read
+   `model.cache_status` in Python before closing the classifier.
+
 ## Upgrade from v0.1.0
 
 You can keep single questions and the same BF16 source. New options include structured input,
@@ -41,7 +64,7 @@ joint questions, `score`, `noul`, an explicitly started [HTTP server on 127.0.0.
 and Q4 weights. CPU selection defaults to automatic. Check thresholds on real combinations
 of questions because even their order can change an answer.
 
-1. Stop the old process. Keep your weights and local changes. Get 0.2.0 in a separate directory as shown below.
+1. Stop the old process. Keep your weights and local changes. Get 0.3.0 in a separate directory as shown below.
 2. Run `uv sync --locked` and `doctor`, then rebuild the native libraries for your source layout.
    The original `build/native.json` and shared libraries are incompatible.
 3. Check `doctor --runtime-only` and repeat the `verify` step below on the same trusted files.
@@ -50,7 +73,7 @@ of questions because even their order can change an answer.
    `image_too_large` in place of `invalid_image_file`. Certain malformed `--file` inputs fail
    before model setup. Handle exit before `ready`.
 
-### Development test scope
+## Earlier development tests
 
 On the RTX 3060 above, development build `49528fa` served a fixed HTTP sequence for eight
 hours in BF16 and two hours in Q4. Median idle anonymous memory in Q4 increased by about
@@ -63,7 +86,7 @@ See the [HTTP guide](HTTP.md#direct-connection-tests) for direct BF16 and standa
 
 ## Get the source
 
-Choose one route. If you already have Torifuda 0.2.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
+Choose one route. If you already have Torifuda 0.3.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
 
 ### From `torifuda.tar`
 
@@ -74,10 +97,10 @@ Start in an empty directory with only the distributor’s `torifuda.tar`. In Bas
   set -euo pipefail
   printf '%s  torifuda.tar\n' "${TORIFUDA_SHA256:?}" | sha256sum -c -
   test "$(git get-tar-commit-id < torifuda.tar)" = "${TORIFUDA_COMMIT:?}"
-  test ! -e torifuda-0.2.0 && test ! -L torifuda-0.2.0 || exit 1
+  test ! -e torifuda-0.3.0 && test ! -L torifuda-0.3.0 || exit 1
   mkdir Strata
   tar -xkf torifuda.tar
-  pin=$(cat torifuda-0.2.0/STRATA_REVISION)
+  pin=$(cat torifuda-0.3.0/STRATA_REVISION)
   test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
   git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
   git -C Strata checkout --detach "$pin"
@@ -90,7 +113,7 @@ Start in an empty directory with only the distributor’s `torifuda.tar`. In Bas
 )
 ```
 
-After `Torifuda + Strata OK`, run `cd ./torifuda-0.2.0` to enter **`torifuda-0.2.0/`** and continue to [Build Torifuda](#build-torifuda).
+After `Torifuda + Strata OK`, run `cd ./torifuda-0.3.0` to enter **`torifuda-0.3.0/`** and continue to [Build Torifuda](#build-torifuda).
 
 ### From Git
 
@@ -131,7 +154,7 @@ export CUDAToolkit_ROOT=/path/to/cuda-12.6
 export CUDACXX="$CUDAToolkit_ROOT/bin/nvcc"
 ```
 
-**Upgrading from a previous version** requires the sync and rebuild below in a clean shell, then a fresh inference process. Old `native.json` records are rejected. Both linking and execution use the `libcudart.so.12` supplied by the locked Torch dependency. Keep Toolkit libraries off `LD_LIBRARY_PATH` and remove overrides that preload another Runtime. The CUDA ceiling shown by the driver is separate from the selected Toolkit version.
+**Upgrading from a previous version** requires the sync and rebuild below in a clean shell, then a fresh inference process. Leave old build records and shared libraries in the original directory. Both linking and execution use the `libcudart.so.12` supplied by the locked Torch dependency. Keep Toolkit libraries off `LD_LIBRARY_PATH` and remove overrides that preload another Runtime. The CUDA ceiling shown by the driver is separate from the selected Toolkit version.
 
 Run from the Torifuda root. The initial sync needs dependency access. Check the JSON from `doctor` for `build_errors` (tools) and `runtime_errors` (CPU, Torch, GPU and Runtime). Check free space on the model volume separately.
 
@@ -193,7 +216,7 @@ Run this in a synced Torifuda clone with a new output path. The helper packages 
 (
   set -euo pipefail
   uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
-  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.2.0/STRATA_REVISION)
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.3.0/STRATA_REVISION)
 )
 ```
 
@@ -472,7 +495,7 @@ If synchronization fails, buffers for outstanding transfers may remain allocated
 
 ## Classify several inputs together
 
-The development branch adds `batch` and `decide_many` for 1–8 independent inputs at a time. These interfaces are unavailable in the published v0.2.0. Questions within one input stay together. Each input has its own context. The same build, verified weights, consent to run model code and dedicated GPU requirements apply. This example uses a verified Q4 directory and writes `inputs.jsonl` in the working directory.
+Use CLI `batch` with a required `--batch-size` of 1–8 or Python `decide_many` and `classify_many` for 1–8 independent inputs. The example uses four. Torifuda computes each input independently, even when Q4 shares transfers. Questions within one input stay together. The same build, verified weights, consent to run model code and dedicated GPU requirements apply. This example uses a verified Q4 directory and writes `inputs.jsonl` in the working directory.
 
 ```bash
 uv run --frozen --offline python - <<'PY' > inputs.jsonl
@@ -527,7 +550,7 @@ Both standard and `large-recent` check free VRAM before and just after allocatin
 If less than 1,024 MiB plus 128 KiB per token in the group remains, Torifuda releases the buffer
 before inference and runs the group sequentially. Free space can change during inference.
 
-### Combine the short cache and shared transfers on a large GPU (development build)
+### Combine the short cache and shared transfers on a large GPU (experimental)
 
 With Q4 and `large-recent`, Torifuda groups valid inputs in order if each has at most 768 tokens including its image. When space permits, groups of two or more within 4,096 tokens keep 68 base and 76 short slots. Each missing expert transfers once per layer and group, including on the first call. No extra warm-up is required. An input of 769–4,096 tokens runs alone after the preceding group. The next short input tries to allocate the short cache again.
 
@@ -557,20 +580,11 @@ PYTHON
 
 Allow 5,130 MiB for the short cache, 432 MiB for shared transfers and headroom of 1,024 MiB plus 128 KiB per token in the group. With 16 or zero short slots, requests run sequentially. Even with 76 slots, insufficient free space (`shared_space`), low headroom after allocation (`shared_headroom`) or an allocation failure (`shared_oom`) causes the group to run sequentially. Torifuda keeps the short cache and checks sharing again on the next group.
 
-Use the standard cache on 12 GiB cards. With images already available on a larger GPU, start with four and compare eight if throughput matters most. Each input waits for the entire group. The figures below are for the standard cache.
+On the tested 4090 with sufficient free memory, try `large-recent` with four images already in hand. On a 12 GiB card use the standard cache.
 
 ### Choose a group size
 
-These CLI measurements used standard Q4 on an RTX 3060 and the same 96 MMBench inputs with images after warm-up. Each column shows a median across three runs. The first reply is timed from the first send. The p95 is the 92nd of 96 waits, each measured from sending a group to receiving that line. Time spent collecting inputs before submission is excluded.
-
-| Group size | Inputs/s | First reply (s) | p95 (s) |
-|---|---:|---:|---:|
-| Single | 0.960 | 1.07 | 1.22 |
-| 2 | 1.362 | 1.71 | 1.71 |
-| 4 | 1.511 | 2.86 | 2.99 |
-| 8 | 1.588 | 5.57 | 5.57 |
-
-Use single decisions for an immediate reply. When images are already available, try four at a time and compare with eight if throughput matters more than the first reply. Input lengths and the first image can affect performance.
+Every input waits for its group. Use single decisions for an immediate reply. When images are already available, try four at a time and compare with eight if throughput matters more than the first reply. Input lengths and the first image can affect performance.
 
 ## Test and troubleshoot
 

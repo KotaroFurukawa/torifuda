@@ -1,4 +1,4 @@
-# Third-party notices for Torifuda 0.2.0
+# Third-party notices for Torifuda 0.3.0
 
 KotaroFurukawa licenses Torifuda's original code, documentation and examples
 under the [MIT License](LICENSE). The distribution also contains the Qwen4
@@ -6,11 +6,12 @@ tokenization pattern described below, covered by Apache-2.0. The package
 metadata lists both licenses because they cover different parts.
 
 Torifuda grew out of a local Clef-2 implementation developed alongside Strata.
-The native bridge, CPU and GPU computation, weight loading, caching, image
-processing and classifier handle one request at a time. Version 0.2.0 adds
-joint questions, a local SystemOne endpoint and optional conversion and
-inference with Q4 expert weights. BF16 remains the default. Neither the
-original model nor a converted pack is included.
+Version 0.3.0 adds ordered batches of up to eight inputs in the CLI and
+Python. Each input has its own computation. With Q4 expert weights, inputs
+can share transfers within a layer. The local SystemOne endpoint accepts
+one input per request. Each input can contain multiple questions.
+BF16 remains the default. Neither the original model nor a converted pack
+is included.
 Torifuda builds against a separate, unmodified Strata checkout.
 
 ## Strata

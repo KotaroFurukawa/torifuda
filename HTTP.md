@@ -1,10 +1,12 @@
 # Local SystemOne API
 
-**Torifuda v0.2.0 (Pre-release)** listens only on 127.0.0.1. It defaults to BF16 and automatic CPU selection.
+**Torifuda v0.3.0 (Pre-release)** listens only on 127.0.0.1. It defaults to BF16 and automatic CPU selection.
 For a verified Q4 pack replace `--source "$CLEF2_SRC"` below with `--format q4 --source "$CLEF2_Q4"`.
 To choose a CPU path add `--cpu-isa avx2` or `--cpu-isa avx512` at startup. For Q4, choose an [expert cache](README.md#expert-cache-at-startup) at startup with `--expert-cache`. Restart to change these settings. HTTP requests cannot override them.
 
 After the [build and verification](README.md), start one process on a dedicated GPU.
+
+v0.2.0 users can [reuse verified weights](README.md#upgrade-from-v020) after rebuilding and repeating verification. The HTTP response format is unchanged. Send one input per request, with up to 64 questions. Use the CLI or Python for batches.
 
 ```bash
 uv run --frozen --offline torifuda serve --source "$CLEF2_SRC" --port 8000

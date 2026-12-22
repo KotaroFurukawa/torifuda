@@ -1,10 +1,12 @@
 # ローカル SystemOne API
 
-**Torifuda v0.2.0（Pre-release）** は 127.0.0.1 だけで待ち受けます。既定は BF16 と CPU 自動選択です。
+**Torifuda v0.3.0（Pre-release）** は 127.0.0.1 だけで待ち受けます。既定は BF16 と CPU 自動選択です。
 検証済み Q4 では下の起動例の `--source "$CLEF2_SRC"` を `--format q4 --source "$CLEF2_Q4"` に替えます。
 CPU を指定するには起動時に `--cpu-isa avx2` または `--cpu-isa avx512` を加えます。Q4 の [Expert キャッシュ](README.ja.md#起動時の-expert-キャッシュ選択)は起動時の `--expert-cache` で選びます。変更には再起動が必要です。HTTP の要求ごとには指定できません。
 
 [構築と検証](README.ja.md)を済ませ、専用 GPU で 1 プロセスだけ起動します。
+
+v0.2.0 からは[移行手順](README.ja.md#v020-からの移行)に従って再構築・再検証し、同じ重みを使えます。HTTP の応答形式は変わりません。1 要求につき 1 入力、最大 64 問です。複数入力には CLI または Python を使います。
 
 ```bash
 uv run --frozen --offline torifuda serve --source "$CLEF2_SRC" --port 8000

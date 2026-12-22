@@ -1,6 +1,6 @@
 [project]
 name = "torifuda"
-version = "0.2.0"
+version = "0.3.0"
 description = "An unofficial local classifier for Cloudflare Clef-2, built with Strata’s Qwen4 kernels."
 authors = [{ name = "KotaroFurukawa" }]
 license = "MIT AND Apache-2.0"
