@@ -278,10 +278,16 @@ uv run --frozen --offline torifuda serve --format q4 --source "$CLEF2_Q4" --port
 余裕 1,024 MiB を見込みます。確保できない場合は短文用を 16 枠または 0 枠に減らします。
 長文では短文枠を解放し、次の短文で再確保を試みます。実行中の空きは変動し、判定完了は保証できません。
 
-起動通知の `expert_cache` と Python の `model.cache_status` で、指定名 `requested`、
-確保した `base`・`recent`、短文用の上限 `short_limit` を確認できます。`reason` は初回前が
+`decide`、`batch`、`serve` は起動に成功すると標準エラーに `ready` を 1 行出します。
+`gpu` と `expert_cache` は起動時点の状態です。増設指定時も、判定中のキャッシュ変更を
+標準エラーに追加で出す処理は廃止しました。判定や一括処理の後の実効枠は、Python で
+分類器を開いている間に `model.cache_status` を参照してください。判定結果とエラーを
+受け取れるように、プロセス終了まで標準出力と標準エラーを並行して読み取ってください。
+
+`requested` は指定名、`base`・`recent` は確保した枠数、`short_limit` は短文用の上限です。
+`reason` は初回前が
 `not_started`、全枠確保時が null、長文時が `long_input` で、縮退時は容量・余裕不足や割当失敗の理由が入ります。
-`optional_ooms` は短文枠や共有領域のメモリ不足による割当失敗の累計です。増設指定時の CLI・サーバーは状態変化も標準エラーに出します。
+`optional_ooms` は短文枠や共有領域のメモリ不足による割当失敗の累計です。
 
 ### Python の起動時間
 

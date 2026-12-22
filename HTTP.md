@@ -162,6 +162,11 @@ Torifuda reserves the loopback port before loading Torch and starts listening af
 setup and any `--warm` prefetch. Wait for the JSON `ready` line on stderr. With `--port 0`,
 use the port in that line. One thread loads the model, runs one decision at a time and closes it.
 
+The server sends `ready` once. Its `gpu` and `expert_cache` fields describe startup. The server
+no longer writes cache changes to stderr, even with a large profile. HTTP responses omit cache
+state. To inspect it after a decision, run the classifier in Python and read `model.cache_status`
+inside its context. Keep reading the server's stderr until exit to collect any errors.
+
 | Stage | Limit and behavior |
 |---|---|
 | Connections | Eight at once, one request per connection. An extra connection may get a 503 with an empty body or disconnect. |

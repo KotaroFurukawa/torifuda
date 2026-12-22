@@ -281,11 +281,17 @@ Both experiments add 4,050 MiB across 40 layers when fully allocated. Use `stand
 optional slots. Long inputs release the optional cache. The next short input tries again.
 Free memory can change during execution. These checks cannot guarantee inference will fit.
 
-Check `expert_cache` in the startup message and `model.cache_status` in Python. `requested` selects the
-profile, `base` and `recent` count allocated slots, and `short_limit` is the requested optional capacity.
+On successful startup, `decide`, `batch` and `serve` write one `ready` line to stderr. Its `gpu` and
+`expert_cache` fields describe the initial state. Even with a large profile, subsequent cache
+changes no longer produce stderr lines. To check the effective capacity after a decision or a
+batch, read `model.cache_status` on the open Python classifier. Keep draining stdout and stderr
+concurrently until exit so results and error messages can be delivered.
+
+`requested` identifies the profile, `base` and `recent` count allocated slots, and `short_limit`
+is the requested optional capacity.
 `reason` starts at `not_started` and changes to null on full allocation, `long_input` on release or
 a space, headroom or allocation failure code on fallback. `optional_ooms` counts failed allocations
-of the optional short cache or shared buffer. With either large profile, the CLI and server also report changes on stderr.
+of the optional short cache or shared buffer.
 
 ### Python startup
 
