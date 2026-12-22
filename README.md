@@ -238,7 +238,7 @@ After review, run the following to verify every file's size and SHA-256 and reco
 uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-code
 ```
 
-Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. If consent is missing, review `joint_schema_model.py` and run the command above only if you trust it. Giving the flag to `decide`, `batch`, `serve` or `pack-q4` at first use also runs full verification. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
+Expected result includes `"verified": 50` and `"trust_model_code": true`. Omitting `--trust-model-code` verifies the files and records no consent, replacing any earlier consent. If consent is missing, review `joint_schema_model.py` and run the command above only if you trust it. Giving the flag to `decide`, `batch`, `serve` or `pack-q4` at first use also runs full verification. A stale verification record requires a fresh `verify` with the correct `--format` even if you pass the trust flag. Keep the source and the verification cache (`$XDG_CACHE_HOME/torifuda` or `~/.cache/torifuda`) on trusted local storage, with the cache outside the source. Never edit the files during use.
 
 Each startup compares revision, resolved path, device, inode, size and timestamps, then hashes the exact Python bytes it executes. Changes require a new verification. To rehash all weights, rerun `verify`. Leave the same cache location in use for inference.
 
@@ -278,7 +278,9 @@ Both experiments add 4,050 MiB across 40 layers when fully allocated. Use `stand
 `large-base` requires 15,314 MiB free at startup and 12,736 MiB before allocating the base, including
 4,096 MiB for staging, images and long inputs. It stops if space is insufficient.
 `large-recent` checks for a 5,130 MiB block plus 1,024 MiB free. It can fall back to 16 or zero
-optional slots. Long inputs release the optional cache. The next short input tries again.
+optional slots. With 16, Torifuda keeps those slots across short inputs, even if space returns.
+With zero, it retries on the next short input. Long inputs release the optional cache. For example,
+a short, short, long, short sequence can use 16 → 16 → 0 → 76 slots.
 Free memory can change during execution. These checks cannot guarantee inference will fit.
 
 On successful startup, `decide`, `batch` and `serve` write one `ready` line to stderr. Its `gpu` and
@@ -289,9 +291,23 @@ concurrently until exit so results and error messages can be delivered.
 
 `requested` identifies the profile, `base` and `recent` count allocated slots, and `short_limit`
 is the requested optional capacity.
-`reason` starts at `not_started` and changes to null on full allocation, `long_input` on release or
-a space, headroom or allocation failure code on fallback. `optional_ooms` counts failed allocations
-of the optional short cache or shared buffer.
+`optional_ooms` counts failed allocations of the optional short cache or shared buffer since startup.
+
+- `reason` describes the last group actually processed, including a single input. It starts at `not_started`.
+  A full short cache normally gives `null`. A long single input gives `long_input`. Codes starting with
+  `large_` or `standard_` explain a reduced or missing short cache.
+- For Q4, `sharing` lists one outcome per group considered for shared transfers in the last completed
+  call, in order. Read it before the next call. Single inputs, one-item tails and invalid entries add
+  nothing. The key is absent if no group qualified, even when every entry was invalid. In that case
+  the last actual decision still determines `reason`. A rejected call that raises an input exception
+  leaves the snapshot unchanged.
+- `["shared", "shared_space", "shared"]` means only the middle group ran sequentially. A successful
+  standard group has `reason="shared"` and zero short slots. Sharing with `large-recent` keeps 76
+  slots and `reason=null`. A group that switches to sequential execution keeps its original reason
+  even if capacity changes during recovery. A subsequent independent short input with full capacity
+  clears the reason. Both profiles can report `shared_space` before allocation or `shared_oom` on
+  allocation. Only `large-recent` checks `shared_headroom` after allocation. If 76 slots were
+  unavailable, `sharing` records the short-cache reason instead.
 
 ### Python startup
 
@@ -351,7 +367,7 @@ the actual option counts. Invalid or oversized requests fail as a whole.
 
 ### Read the probabilities
 
-For the BF16 return example, the CLI gave `0.9961891770362854` in `raw.intent.return` and `0.9962` in `answers.intent.probabilities.return`. Both `model.decide()` and HTTP also round the answers to four decimals. Use CLI `raw` for unrounded values. Remove the CLI tracking `id` before calling Python.
+For the BF16 return example, the CLI gave `0.9961891770362854` in `raw.intent.return` and `0.9962` in `answers.intent.probabilities.return`. Both `model.decide()` and HTTP also round the answers to four decimals. For unrounded values use CLI `raw` or Python `classify` or `classify_many`. Remove the CLI tracking `id` before calling Python.
 
 ```bash
 uv run --frozen --offline python - "$CLEF2_SRC" <<'PY'
@@ -414,7 +430,18 @@ versions, hashes and Ninja's expanded compile and link commands. Keep the record
 flags and paths can contain private information. On a host with strict memory accounting,
 check `CommitLimit` and `Committed_AS` in `/proc/meminfo` if private mappings fail.
 
-The Python entry point is `with classifier(Path(source)) as model:` using `torifuda.runtime.classifier`. Call `model.decide(request)` with explicit `model`, `state`, `questions` and optional `images`. It returns `model`, `answers` and `usage`. Tracking and raw probabilities belong to the CLI. Use one classifier per process and close it after use.
+Import `classifier` from `torifuda.runtime` and use `with classifier(Path(source)) as model:`. Open one classifier per process and close it after use. Supply `model`, `state`, `questions` and optional `images` in Python. Leave out the CLI tracking `id`.
+
+Each successful response contains `model`, `answers` and `usage`. Probabilities and scores in `answers` are rounded to four decimal places. Only the CLI echoes a valid tracking `id` and adds a one-based `line` to input errors. Errors have no `raw`.
+
+| Interface | Success | Input error |
+|---|---|---|
+| Python `decide` | Response dictionary without `raw` | Raises `torifuda.protocol.Invalid` |
+| Python `classify` | Pair `(response, raw)` with unrounded probabilities in the second dictionary | Raises `torifuda.protocol.Invalid` |
+| Python `decide_many` | One `decide` dictionary per valid entry | `{"error": code}` at that position |
+| Python `classify_many` | One dictionary per valid entry with an extra `raw` field | `{"error": code}` at that position |
+| CLI `decide` and `batch` | One JSON line with `raw` and optional `id` | `error`, `line` and validated `id` when available |
+| [HTTP](HTTP.md) | One response without `raw` or a separate image token count | Invalid input such as `{}` returns 400 with `{"error":"invalid_request"}` |
 
 Keep PyTorch defaults at float32 on CPU. Open the classifier and call it outside CPU and CUDA autocast. Torifuda checks these settings at startup and before each decision. Exit any outer autocast or device context and restore the defaults before retrying. Do not change process-wide defaults during a call.
 
@@ -451,7 +478,11 @@ uv run --frozen --offline torifuda batch --source "$CLEF2_Q4" --format q4 --batc
 `batch` waits for `--batch-size` lines or EOF. This example reaches EOF with three inputs and four questions, so it returns three lines in input order. For an immediate reply after each line, use `decide`. A program driving the CLI should drain stdout and stderr concurrently and close stdin after the final line.
 
 - Send one JSON object per line. Each line has the same limits, optional `id`, inline `images` and successful `raw` output as `decide`. Match responses by position even if IDs repeat. HTTP continues to take one input per request. An array in `state` is one input.
-- An invalid line counts toward the group size. Its response contains `error`, a one-based `line` and the `id` when available and valid. Processing continues. Exit status is 0 for success and 2 for input errors. An internal inference failure stops processing with status 1. Standard error identifies the first unreturned line. Check both the response count and exit status.
+- An invalid line counts toward the group size. Its response contains `error`, a one-based `line` and the `id` when available and valid. Processing continues.
+
+**Check the received stream.** Parse only complete, LF-terminated JSON lines. Match each position to the input, including errors and the final partial group. Check the count and exit status together. Expect 0 for all successes or 2 for a completed stream with input errors. A missing, extra or truncated line, an inconsistent status or an abnormal exit requires investigation.
+
+On interruption, stderr may report the first line for which the sender could not confirm both the write and flush. A partial line or even a complete line may already have arrived. A native exit can leave no diagnostic. Python normally exits with status 1 on a fatal error. The line number cannot confirm delivery or tell you where to resume. Torifuda does not automatically rerun inference.
 
 ### Handle partial errors in Python
 
@@ -471,15 +502,15 @@ with classifier(Path(sys.argv[1]), format="q4") as model:
 PY
 ```
 
-Pass `decide_many` a list of the same dictionaries you would pass to `decide`. Include `model` and remove the CLI-only `id`. Each successful entry has `model`, `answers` and `usage`. A non-list, an empty list or more than eight entries raises `ValueError` before inference. You can continue after an input error. If inference raises an exception, stop using the classifier and exit its context. As with single decisions, we recommend making calls from the same thread.
+Pass `decide_many` or `classify_many` a list of 1–8 request dictionaries. The methods validate and process the same shallow snapshot. **Leave the list, dictionaries and all nested values unchanged until the call returns.** A non-list, an empty list or more than eight entries raises `ValueError` before inference. Both methods return a list in input order. You can continue after an input error. If inference raises an exception, stop using the classifier and exit its context. As with single decisions, make calls from the same thread.
 
 An input above 4,096 tokens including its image gets `too_many_tokens`. If only the sum exceeds the limit, the runtime splits the group in order. A single input or a one-item tail uses the usual single path.
 
-With the standard Q4 cache, groups with at least two valid inputs after splitting share expert weight transfers within each layer. The 68 base slots stay in place. Torifuda releases the 16 optional short-input slots and uses 432 MiB for one layer. The next short single input restores those slots if space allows. BF16 and Q4 `large-base` run sequentially. Groups that cannot reserve the shared buffer also run sequentially. Torifuda never retries a GPU failure during inference.
+With the standard Q4 cache, groups with at least two valid inputs after splitting try to share expert weight transfers within each layer. The 68 base slots stay in place. Torifuda releases the 16 optional short-input slots and uses 432 MiB for one layer. The next short single input restores those slots if space allows. BF16 and Q4 `large-base` run sequentially. Groups that cannot reserve the shared buffer also run sequentially. Torifuda never retries a GPU failure during inference.
 
 ### Combine the short cache and shared transfers on a large GPU (development build)
 
-With Q4 and `large-recent`, Torifuda groups valid inputs in order if each has at most 768 tokens including its image. Groups of two or more within 4,096 tokens keep 68 base and 76 short slots. Each missing expert transfers once per layer and group, including on the first call. No extra warm-up is required. An input of 769–4,096 tokens runs alone after the preceding group. The next short group tries to allocate the short cache again.
+With Q4 and `large-recent`, Torifuda groups valid inputs in order if each has at most 768 tokens including its image. When space permits, groups of two or more within 4,096 tokens keep 68 base and 76 short slots. Each missing expert transfers once per layer and group, including on the first call. No extra warm-up is required. An input of 769–4,096 tokens runs alone after the preceding group. The next short input tries to allocate the short cache again.
 
 Use the `inputs.jsonl` above or try four inputs in Python. Successful `classify_many` entries include unrounded probabilities in `raw`. Use `decide_many` for answers and usage alone.
 

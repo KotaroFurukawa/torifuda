@@ -62,7 +62,7 @@ CLI、Python、HTTP で共通です。`questions` に混在させられます。
 - `{"type":"noul","instructions":"返品を希望しているか"}` では真の確率を `noul` に返します。任意の `criteria` オブジェクトで `true`、`false` の一方または両方の説明を指定できます。省略分には固定モデルの既定値を使います。
 - `{"type":"score","criteria":["低","中","高"]}` では 0 始まりの段階の期待値を `score`、最大確率を `confidence`、番号と説明の対応を `legend`、各段階の確率を `probabilities` に返します。順に並べた文字列を 2〜64 個指定します。
 
-計算には丸め前の値を使い、最後に小数 4 桁に丸めます。丸め前の確率は CLI で確認できます。
+計算には丸め前の値を使い、最後に小数 4 桁に丸めます。丸め前の確率は CLI の `raw`、Python の `classify` が返す組の 2 番目、または `classify_many` の成功要素の `raw` で確認できます。Python の `decide` と `decide_many` は丸め前の値を返しません。HTTP の応答に CLI の追跡用 `id` やエラー行番号 `line` は付きません。
 構造化された指示文や null の候補説明は対象外です。
 
 ## 既存のクライアントで使う

@@ -64,7 +64,10 @@ Use nonblank string instructions or omit them to use the question ID.
 - `{"type":"score","criteria":["Low","Normal","High"]}` returns the expected zero-based index as `score`, the highest probability as `confidence`, a numbered `legend` and per-index probabilities. Provide 2–64 ordered strings.
 
 These use the unrounded distribution for computation. The final numbers are rounded to four decimals.
-Use the CLI for raw probabilities. Structured instructions and null option descriptions are unsupported.
+For unrounded probabilities, use CLI `raw`, Python `classify` (the second item of the pair)
+or `classify_many` (`raw` on successful entries). Python `decide` and `decide_many` omit them.
+HTTP responses never include CLI tracking `id` or error `line` fields.
+Structured instructions and null option descriptions are unsupported.
 
 ## Using existing clients
 
