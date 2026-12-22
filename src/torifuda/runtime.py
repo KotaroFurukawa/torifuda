@@ -273,19 +273,32 @@ class _Classifier:
             for group, tokens in self._groups(batch, results):
                 with self._inference():
                     items = [item for _, item in group]
-                    pool = self.experts.shared_pool(tokens) if len(items) > 1 else None
-                    if pool is None:
-                        decisions = [self.infer(*item) for item in items]
-                    else:
-                        decisions = self._run(items, pool)
-                        del pool
+                    decisions = self._group(items, tokens)
                     for (index, _), (response, raw) in zip(group, decisions, strict=True):
                         results[index] = {**response, "raw": raw}
                 del items, group
             return results
 
+    def _group(self, items, tokens):
+        if len(items) == 1:
+            return [self.infer(*items[0])]
+        recent = self.experts.requested == "large-recent"
+        if recent:
+            # Use the first actual request for admission, just like infer.
+            self.experts.prepare(len(items[0][1].input_ids))
+        pool = self.experts.shared_pool(tokens)
+        if pool is not None:
+            return self._run(items, pool)
+        if recent:
+            # Already prepared. Do not try a failed allocation twice for
+            # this request. Subsequent requests follow normal serial policy.
+            first = self._run(items[:1], None)
+            return first + [self.infer(*item) for item in items[1:]]
+        return [self.infer(*item) for item in items]
+
     def _groups(self, requests, results):
-        share = self.format == "q4" and self.experts.requested == "standard" and len(requests) > 1
+        recent = self.experts.requested == "large-recent"
+        share = self.format == "q4" and (recent or self.experts.requested == "standard") and len(requests) > 1
         group = []
         tokens = 0
         for index, request in enumerate(requests):
@@ -294,7 +307,10 @@ class _Classifier:
             except Invalid as exc:
                 results[index] = {"error": str(exc)}
                 continue
-            if not share:
+            if not share or (recent and len(encoded.input_ids) > 768):
+                if group:
+                    yield group, tokens
+                    group, tokens = [], 0
                 yield [(index, (request, encoded, images, dims))], 0
                 del images
                 continue

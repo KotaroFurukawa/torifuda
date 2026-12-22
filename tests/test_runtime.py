@@ -895,12 +895,102 @@ class LifecycleTests(unittest.TestCase):
         self.assertIsNotNone(retained.__traceback__)
         self.check_released()
 
-    def test_singleton_and_nonstandard_caches_use_single_inference(self):
+    def test_singleton_and_large_base_use_single_inference(self):
         for cache in ("large-base", "large-recent", "standard"):
             with self.runtime.classifier(self.root, format="q4", expert_cache=cache) as model:
                 model.experts.shared_pool = Mock(side_effect=AssertionError("unexpected sharing"))
                 self.assertEqual(model.decide_many([{}]), [model.decide({})])
-                if cache != "standard":
+                if cache == "large-base":
                     self.assertEqual(model.decide_many([{}, {}]), [{"ok": True}] * 2)
                 model.experts.shared_pool.assert_not_called()
         self.assertEqual(self.live_at_clear, [0, 0, 0])
+
+    def test_recent_groups_flush_before_long_inputs_and_resume(self):
+        from torifuda.protocol import Invalid
+
+        def encode(_, __, n):
+            if n > 4096:
+                raise Invalid("too_many_tokens")
+            return SimpleNamespace(input_ids=range(n)), [], []
+
+        def run(items, pool):
+            calls.append(([i[0] for i in items], pool))
+            return [({"n": i[0]}, {}) for i in items]
+
+        with (
+            self.runtime.classifier(self.root, format="q4", expert_cache="large-recent") as model,
+            patch.object(self.runtime.inputs, "encode", side_effect=encode),
+        ):
+            calls = []
+            model.experts.prepare = Mock()
+            model.experts.shared_pool = Mock(side_effect=lambda tokens: tokens)
+            model._run = run
+            values = [4097, 768, 12, 769, 4096, 5, 3, 4]
+            replies = model.decide_many(values)
+            self.assertEqual(
+                replies,
+                [
+                    {"error": "too_many_tokens"},
+                    {"n": 768},
+                    {"n": 12},
+                    {"ok": True},
+                    {"ok": True},
+                    {"n": 5},
+                    {"n": 3},
+                    {"n": 4},
+                ],
+            )
+            self.assertEqual(calls, [([768, 12], 780), ([5, 3, 4], 12)])
+            calls.clear()
+            model.decide_many([768] * 5 + [256, 1, 1])
+            self.assertEqual(calls, [([768] * 5 + [256], 4096), ([1, 1], 2)])
+            calls.clear()
+            model.experts.prepare.reset_mock()
+            model.experts.shared_pool.side_effect = None
+            model.experts.shared_pool.return_value = None
+            self.assertEqual(model.decide_many([2, 3]), [{"n": 2}, {"ok": True}])
+            self.assertEqual(calls, [([2], None)])
+            model.experts.prepare.assert_called_once_with(2)
+            model._run = Mock(side_effect=Invalid("internal"))
+            with self.assertRaisesRegex(Invalid, "internal"):
+                model.decide_many([2, 3])
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                model.decide_many([2, 3])
+        self.check_released()
+
+    def test_recent_pool_admission_preserves_cache(self):
+        e = importlib.import_module("torifuda.experts")
+        cuda = e.torch.cuda
+        cuda.empty_cache = Mock()
+        cuda.OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
+        instance = e.Experts(Mock(q4=True), Mock(), Mock(), Mock(), "large-recent")
+        instance.report = Mock()
+        reserve = e.RECENT_RESERVE + (4096 << 17)
+        with patch.object(e, "room_for") as free, patch.object(e.torch, "empty") as create:
+            for cache in (None, SimpleNamespace(slots=16)):
+                instance.recent = cache
+                self.assertIsNone(instance.shared_pool(4096))
+                self.assertIs(instance.recent, cache)
+            free.assert_not_called()
+            cache = instance.recent = SimpleNamespace(slots=76)
+            required = reserve + 256 * e.STRIDE
+            free.return_value = required - 1
+            self.assertIsNone(instance.shared_pool(4096))
+            self.assertEqual(instance.reason, "shared_space")
+            create.assert_not_called()
+            free.return_value = required
+            create.side_effect = cuda.OutOfMemoryError()
+            self.assertIsNone(instance.shared_pool(4096))
+            self.assertEqual(instance.reason, "shared_oom")
+            create.side_effect = RuntimeError("CUDA")
+            with self.assertRaisesRegex(RuntimeError, "CUDA"):
+                instance.shared_pool(4096)
+            create.side_effect = None
+            cuda.mem_get_info.side_effect = [(reserve - 1, 0), (reserve, 0)]
+            self.assertIsNone(instance.shared_pool(4096))
+            self.assertEqual(instance.reason, "shared_headroom")
+            self.assertIs(instance.shared_pool(4096), create.return_value)
+            self.assertIsNone(instance.reason)
+            self.assertEqual(instance.optional_ooms, 1)
+            self.assertIs(instance.recent, cache)
+            self.assertEqual(instance.report.call_count, 4)

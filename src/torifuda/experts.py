@@ -132,23 +132,41 @@ class Experts:
             self.report(self.status())
 
     def shared_pool(self, tokens):
-        """Start a standard Q4 group. Only the optional allocation may fall back."""
+        """Admit a group before inference. Only optional allocation can fall back."""
+        recent = self.requested == "large-recent"
+        if recent and (self.recent is None or self.recent.slots != self.short_slots):
+            return None
         # The last inference joined the copy stream and completed all CPU work.
-        # Never drop the short cache while a reader can still reference it.
         torch.cuda.synchronize()
-        self.recent = None
-        self.reason = "shared"
-        self.reset()
+        if not recent:
+            self.recent = None
+            self.reason = "shared"
+            self.reset()
+        previous = self.status() if recent and self.report else None
+        pool, reason = self._allocate_pool(tokens, recent)
+        if recent:
+            self.reason = reason
+            if self.report and previous != self.status():
+                self.report(self.status())
+        return pool
+
+    def _allocate_pool(self, tokens, recent):
         # Preserve 1 GiB of headroom plus 128 KiB/token for retained states.
         # This is an admission estimate, not a guarantee against fragmentation.
-        required = 256 * STRIDE + RECENT_RESERVE + tokens * (128 << 10)
+        reserve = RECENT_RESERVE + tokens * (128 << 10)
+        required = 256 * STRIDE + reserve
         if room_for(required) < required:
-            return None
+            return None, "shared_space"
         try:
-            return torch.empty((256, STRIDE), dtype=torch.uint8, device="cuda")
+            pool = torch.empty((256, STRIDE), dtype=torch.uint8, device="cuda")
         except torch.cuda.OutOfMemoryError:
             self.optional_ooms += 1
-            return None
+            return None, "shared_oom"
+        if recent and torch.cuda.mem_get_info()[0] < reserve:
+            del pool
+            torch.cuda.empty_cache()
+            return None, "shared_headroom"
+        return pool, None
 
     def _prepare_recent(self, tokens):
         if tokens > 768:
