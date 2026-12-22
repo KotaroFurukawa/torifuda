@@ -1114,6 +1114,59 @@ class LifecycleTests(unittest.TestCase):
             model._run = run
             yield model, experts, seen
 
+    def test_large_base_serial_boundaries_and_invalid_first(self):
+        with self.batch_cache("large-base") as (model, _, seen):
+            model.experts.shared_pool = Mock(side_effect=AssertionError("unexpected sharing"))
+            self.assertEqual(model.decide_many([None]), [{"error": "invalid_request"}])
+            self.assertEqual(model.cache_status["reason"], "not_started")
+            self.assertEqual(model.decide(768), {"n": 768})
+            first = model.experts.recent
+            self.assertEqual(first.slots, 16)
+            self.assertEqual(
+                model.decide_many([769, 768, None, 4096, 5, 6]),
+                [{"n": 769}, {"n": 768}, {"error": "invalid_request"}, {"n": 4096}, {"n": 5}, {"n": 6}],
+            )
+            self.assertEqual(
+                seen, [([n], False, "long_input" if n > 768 else None) for n in (768, 769, 768, 4096, 5, 6)]
+            )
+            self.assertIsNot(first, model.experts.recent)
+            self.assertEqual((model.cache_status["base"], model.cache_status["recent"]), (128, 16))
+            self.assertNotIn("sharing", model.cache_status)
+            model.experts.shared_pool.assert_not_called()
+        self.check_released()
+
+    def test_large_base_mandatory_oom_closes_without_fallback(self):
+        from torifuda import experts
+
+        cuda = experts.torch.cuda
+        cuda.OutOfMemoryError = type("MockOOM", (RuntimeError,), {})
+        cuda.mem_get_info.return_value = (20 << 30, 0)
+        shapes = []
+        original = experts.torch.empty
+
+        def allocate(shape, **kwargs):
+            if shape == 0:
+                return original(0)
+            shapes.append(shape)
+            raise cuda.OutOfMemoryError("required base")
+
+        def create(files, *args):
+            files.q4 = True
+            return experts.Experts(files, *args)
+
+        with (
+            patch.object(self.runtime, "Experts", create),
+            patch.object(experts.torch, "empty", allocate),
+            self.assertRaisesRegex(cuda.OutOfMemoryError, "required base"),
+            self.runtime.classifier(self.root, format="q4", expert_cache="large-base"),
+        ):
+            self.fail("mandatory cache unavailable")
+        self.assertEqual(shapes, [(40, 128, 1769472)])
+        self.assertEqual(self.events.count("close"), 1)
+        self.check_released()
+        with self.runtime.classifier(self.root, format="q4") as model:
+            self.assertTrue(model.decide({})["ok"])
+
     def test_sharing_reason_during_fallback_then_single_then_shared(self):
         for profile in ("standard", "large-recent"):
             large = profile == "large-recent"

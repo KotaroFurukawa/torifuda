@@ -134,6 +134,43 @@ class RecentTests(unittest.TestCase):
                     e.cache[0, : len(ids[:68]), 0] = ids[:68]
                 self.check_state()
 
+    def test_large_base_keeps_only_first_rows_in_plan_order(self):
+        e = self.expert
+        e.q4, e.slots, e.recent = True, 128, None
+        e.cache = empty((2, 128, 1))
+        e.indices = np.full((2, 256), -1, np.int32)
+
+        def serial(routes, cache):
+            groups, offset = self.plan(routes, cache, 0)
+            ids = e.ordered[: sum(len(g.experts) for g in groups)]
+            e.maps[offset : offset + len(ids)] = cache[ids]
+            return groups, offset
+
+        e.native_plan = serial
+        e.load = lambda layer, group, *args: (group.experts[:, None], 0, Mock())
+        e._project = Mock()
+        # The planner supplies a different, non-ID order in each layer.
+        rng = np.random.default_rng(9)
+        for layer, n in enumerate((11, 151)):
+            first = rng.permutation(256)[:n].astype(np.int32)
+            rows = first[:128]
+            index = np.full(256, -1, np.int32)
+            index[rows] = np.arange(len(rows))
+            for tokens, order in (
+                (768, first),
+                (769, np.arange(256)),
+                (4096, np.arange(256)[::-1]),
+                (1, first[:8]),
+            ):
+                e.reset()
+                routes = np.resize(order, (tokens, 8))
+                # Stub the projection, which otherwise allocates the full CUDA output.
+                with patch.object(self.module.torch, "empty", return_value=None):
+                    e.layer(layer, Mock(size=Mock(return_value=tokens)), routes)
+                np.testing.assert_array_equal(e.indices[layer], index)
+                np.testing.assert_array_equal(e.cache[layer, : len(rows), 0], rows)
+                self.assertTrue(np.all(e.cache[layer, len(rows) :] == -1))
+
     def test_serial_tile_keeps_source_indices_on_interruption(self):
         e = self.expert
         e.q4, e.recent = True, None

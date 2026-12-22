@@ -154,6 +154,10 @@ def observe(model, api, batch):
 def route(status, runs, valid, q4):
     assert all(r["layers"] == 40 for r in runs)
     sharing = status.get("sharing", [])
+    if status.get("requested") == "large-base":
+        assert q4 and status["base"] == 128 and not sharing
+        assert len(runs) == valid and all(not r["shared"] and r["width"] == 1 for r in runs)
+        return "serial"
     candidate = q4 and valid > 1
     if any(r["shared"] for r in runs):
         assert candidate and len(runs) == 1 and runs[0]["width"] == valid
@@ -174,11 +178,23 @@ def route(status, runs, valid, q4):
     return "fallback"
 
 
-def exercise(model, torch):
+def check_standard(reference, standard):
+    assert list(reference) == list(standard)
+    for key, item in reference.items():
+        assert item == standard[key]
+        if "error" not in item:
+            assert bits(item["raw"]) == bits(standard[key]["raw"])
+
+
+def exercise(model, torch, standard=None):
     from torifuda import experts
 
     requests = panel(model)
     reference = singles(model, requests)
+    large_base = model.cache_status["requested"] == "large-base"
+    if large_base:
+        check_standard(reference, standard)
+        emit(standard_match=True, inputs=len(reference))
     emit(single=reference, gpu=model.gpu, format=model.format, cpu=model.cpu_isa)
     q4 = model.format == "q4"
     missing = []
@@ -186,7 +202,9 @@ def exercise(model, torch):
         for name, keys in CASES.items():
             forced = name == "decline"
             status = model.cache_status
-            if forced and (not q4 or (status["requested"] == "large-recent" and status["recent"] != 76)):
+            if forced and (
+                not q4 or large_base or (status["requested"] == "large-recent" and status["recent"] != 76)
+            ):
                 emit(api=api, skipped=name, reason="no eligible shared pool")
                 continue
             batch = [requests[k] for k in keys]
@@ -234,14 +252,18 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--format", choices=("q4", "bf16"), required=True)
-    parser.add_argument("--expert-cache", choices=("standard", "large-recent"), default="standard")
+    parser.add_argument(
+        "--expert-cache", choices=("standard", "large-recent", "large-base"), default="standard"
+    )
     parser.add_argument("--cpu-isa", choices=ISA_CHOICES, default="auto")
     parser.add_argument("--require-sharing", action="store_true", help="fail on any unforced Q4 fallback")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run with Python assertions enabled")
     if args.format != "q4" and (args.require_sharing or args.expert_cache != "standard"):
-        parser.error("sharing and large-recent require Q4")
+        parser.error("sharing and larger caches require Q4")
+    if args.expert_cache == "large-base" and args.require_sharing:
+        parser.error("large-base always runs sequentially")
 
     check_environment()
     check_cpu(args.cpu_isa)
@@ -249,11 +271,20 @@ def main():
     torch = cuda.load_torch()
     from torifuda.runtime import classifier
 
+    standard = None
+    if args.expert_cache == "large-base":
+        from torifuda.experts import check_startup_cache
+
+        check_startup_cache("large-base", torch.cuda.mem_get_info()[0])
+        with classifier(args.source, format="q4", cpu_isa=args.cpu_isa) as base:
+            assert base.cache_status["requested"] == "standard"
+            standard = singles(base, panel(base))
+            emit(standard=standard)
     with classifier(
         args.source, format=args.format, cpu_isa=args.cpu_isa, expert_cache=args.expert_cache
     ) as model:
         assert model.format == args.format and model.cache_status["requested"] == args.expert_cache
-        missing = exercise(model, torch)
+        missing = exercise(model, torch, standard)
     if args.require_sharing and missing:
         raise SystemExit("Q4 sharing required. See unshared groups above.")
 

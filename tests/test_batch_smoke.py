@@ -46,6 +46,21 @@ class SmokeChecks(unittest.TestCase):
         with self.assertRaises(AssertionError):
             smoke.route(status, [run], 2, False)
 
+    def test_large_base_requires_serial_runs_and_standard_bits(self):
+        status = {"requested": "large-base", "base": 128}
+        run = {"width": 1, "shared": False, "layers": 40}
+        self.assertEqual(smoke.route(status, [run, run], 2, True), "serial")
+        for change in ({"shared": True}, {"width": 2}, {"layers": 39}):
+            with self.assertRaises(AssertionError):
+                smoke.route(status, [run, dict(run, **change)], 2, True)
+        for change in ({"base": 68}, {"sharing": ["shared_space"]}):
+            with self.assertRaises(AssertionError):
+                smoke.route(dict(status, **change), [run, run], 2, True)
+        ref = {"a": {"raw": {"q": {"x": 0.0}}}, "bad": {"error": "invalid_request"}}
+        smoke.check_standard(ref, ref)
+        with self.assertRaises(AssertionError):
+            smoke.check_standard(ref, dict(ref, a={"raw": {"q": {"x": -0.0}}}))
+
     def test_decide_checks_hidden_scores_and_classify_checks_public_scores(self):
         answer = {"model": "test", "answers": {"q": {}}, "usage": {"input_tokens": 1}}
         raw = {"q": {"a": 0.5, "b": 0.5}}

@@ -335,7 +335,13 @@ class FilePreflight(unittest.TestCase):
         self.assertEqual(self.runtime.classifier.call_args.kwargs["expert_cache"], "large-base")
 
     def test_batch_factory_and_exit(self):
-        args = ["batch", "--source", "weights", "--batch-size", "2", "--expert-cache", "large-recent"]
+        self.check_batch_factory("large-recent")
+
+    def test_large_base_batch_factory_and_exit(self):
+        self.check_batch_factory("large-base")
+
+    def check_batch_factory(self, profile):
+        args = ["batch", "--source", "weights", "--batch-size", "2", "--expert-cache", profile]
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(cli.main([*args, "--format", "bf16"]), 1)
             self.assertIn("require Q4", err.getvalue())
@@ -343,7 +349,7 @@ class FilePreflight(unittest.TestCase):
         self.runtime.classifier.assert_not_called()
 
         events = []
-        ready = {"requested": "large-recent", "recent": 0, "reason": "not_started"}
+        ready = {"requested": profile, "recent": 0, "reason": "not_started"}
         self.model.format, self.model.cache_status = "q4", ready
 
         @contextmanager
@@ -382,7 +388,7 @@ class FilePreflight(unittest.TestCase):
                 warm=True,
                 format="q4",
                 cpu_isa="avx2",
-                expert_cache="large-recent",
+                expert_cache=profile,
             )
             self.assertEqual(events, ["open", ["0", "1"], ["2"], "close"])
             first, *rest = err.getvalue().splitlines()
