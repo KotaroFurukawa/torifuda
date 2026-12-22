@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -333,6 +333,83 @@ class FilePreflight(unittest.TestCase):
         self.model.classify.return_value = {}, {}
         self.assertEqual(self.invoke(encode(body()), "--format", "q4", "--expert-cache", "large-base")[0], 0)
         self.assertEqual(self.runtime.classifier.call_args.kwargs["expert_cache"], "large-base")
+
+    def test_batch_factory_and_exit(self):
+        args = ["batch", "--source", "weights", "--batch-size", "2", "--expert-cache", "large-recent"]
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main([*args, "--format", "bf16"]), 1)
+            self.assertIn("require Q4", err.getvalue())
+        self.torch.assert_not_called()
+        self.runtime.classifier.assert_not_called()
+
+        events = []
+        ready = {"requested": "large-recent", "recent": 0, "reason": "not_started"}
+        self.model.format, self.model.cache_status = "q4", ready
+
+        @contextmanager
+        def open_model(*args, **kwargs):
+            events.append("open")
+            try:
+                yield self.model
+            finally:
+                events.append("close")
+
+        def classify(requests):
+            self.assertTrue(err.getvalue().endswith("\n"))
+            self.assertEqual(json.loads(err.getvalue())["expert_cache"], ready)
+            states = [req["state"] for req in requests]
+            events.append(states)
+            if fail and "2" in states:
+                raise RuntimeError("private")
+            return [{"n": n, "raw": {}} for n in states]
+
+        self.runtime.classifier.side_effect = open_model
+        self.model.classify_many.side_effect = classify
+        args.extend(["--format", "q4", "--cpu-isa", "avx2", "--warm", "--trust-model-code"])
+        data = b"".join(encode(body(state=str(n), id="same")) for n in range(3))
+        for fail in (False, True):
+            events.clear()
+            self.runtime.classifier.reset_mock()
+            with (
+                patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data))),
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli.main(args), int(fail))
+            self.runtime.classifier.assert_called_once_with(
+                Path("weights"),
+                trust=True,
+                warm=True,
+                format="q4",
+                cpu_isa="avx2",
+                expert_cache="large-recent",
+            )
+            self.assertEqual(events, ["open", ["0", "1"], ["2"], "close"])
+            first, *rest = err.getvalue().splitlines()
+            self.assertEqual(
+                json.loads(first),
+                {
+                    "ready": True,
+                    "libraries": [],
+                    "cpu_isa": "avx2",
+                    "format": "q4",
+                    "gpu": self.model.gpu,
+                    "expert_cache": ready,
+                },
+            )
+            self.assertEqual(
+                rest,
+                [
+                    "torifuda: batch stopped, sender could not confirm write and flush for line 3",
+                    "torifuda: batch failed (RuntimeError)",
+                ]
+                if fail
+                else [],
+            )
+            self.assertEqual(
+                list(map(json.loads, out.getvalue().splitlines())),
+                [{"id": "same", "n": str(n), "raw": {}} for n in range(2 if fail else 3)],
+            )
 
     def test_early_errors_and_precedence(self):
         bad = body(id="a", questions={"ok": {"type": "noul"}, "bad": {"type": "choice"}})
