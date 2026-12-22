@@ -3,6 +3,7 @@
 import importlib
 import sys
 import unittest
+import weakref
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -132,6 +133,33 @@ class RecentTests(unittest.TestCase):
                     e.indices[0, ids[:68]] = np.arange(len(ids[:68]))
                     e.cache[0, : len(ids[:68]), 0] = ids[:68]
                 self.check_state()
+
+    def test_serial_tile_keeps_source_indices_on_interruption(self):
+        e = self.expert
+        e.q4, e.recent = True, None
+        e.indices[0, 0] = 0  # one hit forces mixed assembly
+
+        def mixed(routes, cache):
+            plan, offset = self.plan(routes, cache, 0)
+            e.maps[offset : offset + 8] = cache[routes.ravel()]
+            return plan, offset
+
+        e.native_plan = mixed
+        routes = np.arange(8, dtype=np.int32).reshape(1, 8)
+        x = Mock(size=Mock(return_value=1))
+        sources = []
+
+        def load(layer, group, selected, indices, extra, threads):
+            self.assertEqual(len(selected), 7)
+            sources.append(weakref.ref(indices.base))
+            raise KeyboardInterrupt
+
+        e.load = load
+        e.reset()
+        with self.assertRaises(KeyboardInterrupt):
+            e.layer(0, x, routes)
+        self.assertIsNotNone(sources[0]())
+        self.assertIs(e.pending, sources[0]())
 
     def test_cold_partial_and_full_shared_rows(self):
         for first in (11, 68, 71, 256):

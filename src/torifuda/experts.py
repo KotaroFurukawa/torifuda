@@ -95,6 +95,7 @@ class Experts:
         self.ordered = np.empty(256, dtype=np.int32)
         self.plan = np.empty((256, 4), dtype=np.int32)
         self.copy = copy_stream
+        self.pending = None
         torch.cuda.synchronize()
         self.host = [torch.empty((self.tile, width), pin_memory=True, dtype=dtype) for _ in range(2)]
         self.dev = [torch.empty_like(t, device="cuda") for t in self.host]
@@ -365,8 +366,10 @@ class Experts:
 
         metadata = self.maps[: offset + count].cuda(non_blocking=True)
         stream = torch.cuda.current_stream()
-        # The copy stream also consumes the source table. The next layer's
-        # routing fence protects the host table, and all copies join this stream.
+        # The next routing fence protects the host table. Native assemble
+        # reads the device indices on the copy stream, so keep them alongside
+        # the persistent tiles even if the caller clears exception frames.
+        self.pending = metadata
         self.copy.wait_stream(stream)
         indices = metadata[offset:]
         positions = []
@@ -418,6 +421,7 @@ class Experts:
             cached(j)
         if share is not None:
             share.finish(self.k, output)
+        self.pending = None  # all transfers joined the allocating stream
         return output
 
     def _shared_plan(self, layer, routes, lengths, recent=None):

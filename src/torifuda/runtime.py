@@ -25,6 +25,8 @@ _OWNER = threading.Lock()
 # Protected by _OWNER. Keep only the two PyTorch stream wrappers across owners.
 _STREAMS = None
 _RESTART = False
+# Only populated if shutdown cannot confirm completion of native transfers.
+_UNDRAINED = None
 
 
 def _check_torch_settings():
@@ -163,6 +165,7 @@ class _Classifier:
         self.active = self.finished = False
         self._sharing = []
         self.stream = self.copy_stream = self.k = self.executor = self.cpu_pool = None
+        self.experts = None
         self.failed_frames = None
 
     @property
@@ -198,6 +201,19 @@ class _Classifier:
         self.experts = Experts(self.files, self.k, self.cpu_pool, self.copy_stream, expert_cache)
         torch.cuda.synchronize()
 
+    def _drain(self):
+        global _UNDRAINED
+        try:
+            torch.cuda.synchronize()
+        except BaseException:
+            # _attempt blocks future owners. Keep both ends of an unconfirmed
+            # native transfer out of the allocators until process exit.
+            if self.experts is not None and self.experts.pending is not None:
+                _UNDRAINED = self.experts
+            raise
+        if self.experts is not None:
+            self.experts.pending = None
+
     def close(self, primary=None):
         with self.lock:
             self.active = False
@@ -209,7 +225,7 @@ class _Classifier:
             # Both streams may still read model tensors and pinned host buffers.
             # Initialization can fail before the native mixer is available.
             if self.stream is not None:
-                first = _attempt(first, "CUDA sync", torch.cuda.synchronize)
+                first = _attempt(first, "CUDA sync", self._drain)
             if self.k is not None:
                 if self.k.state == "active":
                     first = _attempt(first, "native close", self.k.checked, "close", mixer=self.k)
@@ -296,7 +312,13 @@ class _Classifier:
         pool = self.experts.shared_pool(tokens)
         if pool is not None:
             self._sharing.append("shared")
-            return self._run(items, pool)
+            # A caller can clear exception frames before leaving the context.
+            # Only a successful _run (including _answer's sync) or drain can
+            # release the target of a transfer interrupted before event.record.
+            self.experts.pending = pool
+            results = self._run(items, pool)
+            self.experts.pending = None
+            return results
         fallback = self.experts.reason
         self._sharing.append(fallback)
         if recent:

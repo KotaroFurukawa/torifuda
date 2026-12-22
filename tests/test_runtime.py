@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import threading
+import traceback
 import unittest
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -101,6 +102,7 @@ class LifecycleTests(unittest.TestCase):
 
         class Experts:
             def __init__(self, files, kernels, pool, copy_stream, expert_cache):
+                self.pending = None
                 self.requested = expert_cache
                 self.reason = "shared_space"
                 self.copy = copy_stream
@@ -940,6 +942,83 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("infer", self.events)
         self.assertIsNotNone(retained.__traceback__)
         self.check_released()
+
+    def test_pool_survives_caller_clearing_frames_until_sync(self):
+        for clear, sync_fault in ((False, False), (True, False), (True, True)):
+            with self.subTest(clear=clear, sync_fault=sync_fault):
+                self.check_transfer_lifetime(clear, sync_fault)
+
+    def check_transfer_lifetime(self, clear, sync_fault):
+        refs, events = [], []
+        primary = KeyboardInterrupt()
+        e = importlib.import_module("torifuda.experts")
+
+        class Tile(Resource):
+            def __getitem__(self, key):
+                return self
+
+        def allocate(tokens):
+            pool = Tile()
+            refs.append(weakref.ref(pool))
+            return pool
+
+        def interrupt(layer, ids, host, dest, threads):
+            self.assertIs(dest, refs[0]())
+            events.append("submit")
+            raise primary
+
+        def run(items, pool):
+            ex = model.experts
+            ex.tile, ex.serial, ex.recent = 8, 0, None
+            ex.filled = [SimpleNamespace(synchronize=lambda: None, record=lambda _: events.append("record"))]
+            ex.host = [[1]]
+            ex.transfer = interrupt
+            ex._shared_plan = lambda *_: (0, 0, [1], None, [[]])
+            e.Experts.shared_layer(ex, 0, [SimpleNamespace(size=lambda _: 1)] * 2, None, pool)
+
+        def sync():
+            if events != ["submit"]:
+                return
+            events.append(("sync", refs[0]() is not None))
+            if sync_fault:
+                raise RuntimeError("sync failed")
+
+        runtime = self.runtime
+        with (
+            patch.object(runtime, "_UNDRAINED", None, create=True),
+            patch.object(runtime, "_RESTART", False),
+            patch.object(runtime.torch.cuda, "synchronize", sync),
+            patch.object(runtime.inputs, "encode", lambda *_: (SimpleNamespace(input_ids=[1]), [], [])),
+        ):
+            with (
+                self.assertRaises(KeyboardInterrupt) as raised,
+                runtime.classifier(self.root, format="q4") as model,
+            ):
+                model.experts.shared_pool = allocate
+                model.experts.copy = Mock()
+                model._run = run
+                try:
+                    model.classify_many([{}, {}])
+                except KeyboardInterrupt as exc:
+                    self.assertIs(exc, primary)
+                    if clear:
+                        traceback.clear_frames(exc.__traceback__)
+                    with self.assertRaisesRegex(RuntimeError, "closed"):
+                        model.decide_many([{}, {}])
+                    raise
+                else:
+                    self.fail("lost interrupt")
+            self.assertIs(raised.exception, primary)
+            self.assertEqual(events, ["submit", ("sync", True)])
+            self.assertEqual(len(refs), 1)
+            if sync_fault:
+                self.assertIn("CUDA sync", str(primary.__notes__))
+                self.assert_restart_required()
+                self.assertIsNotNone(refs[0]())
+            else:
+                self.assertIsNone(refs[0]())
+                with self.session() as retry:
+                    self.assertTrue(retry.decide({})["ok"])
 
     def test_singleton_and_large_base_use_single_inference(self):
         for cache in ("large-base", "large-recent", "standard"):
