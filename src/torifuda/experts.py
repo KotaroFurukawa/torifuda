@@ -78,6 +78,7 @@ class Experts:
         self.requested = expert_cache
         self.slots, self.short_slots = cache_slots("q4" if self.q4 else "bf16", expert_cache)
         self.reason = "not_started"
+        self._recent_reason = None
         self.optional_ooms = 0
         width, dtype = (STRIDE, torch.uint8) if self.q4 else (EXPERT, torch.bfloat16)
         self.indices = np.full((40, 256), -1, dtype=np.int32)
@@ -122,9 +123,12 @@ class Experts:
         self.restored = self.promoted = 0
         self.share.reset()
 
-    def prepare(self, tokens):
+    def prepare(self, tokens, *, fallback=None):
         self.reset()
         self._prepare_recent(tokens)
+        # Serial recovery can change capacity mid-group. Keep the admission
+        # failure visible until the next independent group or single request.
+        self.reason = fallback or self._recent_reason
 
     def shared_pool(self, tokens):
         """Admit a group before inference. Only optional allocation can fall back."""
@@ -135,11 +139,10 @@ class Experts:
         torch.cuda.synchronize()
         if not recent:
             self.recent = None
-            self.reason = "shared"
+            self.reason = None
             self.reset()
         pool, reason = self._allocate_pool(tokens, recent)
-        if recent:
-            self.reason = reason
+        self.reason = "shared" if pool is not None and not recent else reason
         return pool
 
     def _allocate_pool(self, tokens, recent):
@@ -165,9 +168,9 @@ class Experts:
             # All copies joined the compute stream and infer synchronized it
             # before returning the previous result. Discard data and indices together.
             self.recent = None
-            self.reason = "long_input"
+            self._recent_reason = "long_input"
         elif self.recent is None:
-            self.reason = None
+            self._recent_reason = None
             if self.requested == "large-recent":
                 required = self.short_slots * Q4_SLOT_BYTES + RECENT_RESERVE
                 if room_for(required) >= required:
@@ -177,13 +180,13 @@ class Experts:
                             return
                         self.recent = None
                         torch.cuda.empty_cache()
-                        self.reason = "large_headroom"
+                        self._recent_reason = "large_headroom"
                 else:
-                    self.reason = "large_space"
+                    self._recent_reason = "large_space"
             if extra_available(self.q4):
                 self._allocate_recent(Q4_CACHES["standard"][1] if self.q4 else 5)
             else:
-                self.reason = self.reason or "standard_space"
+                self._recent_reason = self._recent_reason or "standard_space"
 
     def _allocate_recent(self, slots):
         try:
@@ -192,7 +195,7 @@ class Experts:
             # Only an optional block allocation can fall back. All CUDA
             # errors from inference, synchronization and the free checks propagate.
             self.optional_ooms += 1
-            self.reason = "large_oom" if slots == Q4_CACHES["large-recent"][1] else "standard_oom"
+            self._recent_reason = "large_oom" if slots == Q4_CACHES["large-recent"][1] else "standard_oom"
 
     def transfer(self, layer, ids, host, dest, threads):
         a, b = self.files.experts[layer]

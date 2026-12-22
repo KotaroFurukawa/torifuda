@@ -102,12 +102,13 @@ class LifecycleTests(unittest.TestCase):
         class Experts:
             def __init__(self, files, kernels, pool, copy_stream, expert_cache):
                 self.requested = expert_cache
+                self.reason = "shared_space"
                 self.copy = copy_stream
                 self.cache = track(Resource())
                 self.files = files
                 test.step("experts")
 
-        def infer(model, *args):
+        def infer(model, *args, fallback=None):
             data = track(Resource())
             test.step("infer")
             return {"ok": bool(data)}, {}
@@ -142,6 +143,7 @@ class LifecycleTests(unittest.TestCase):
                 inputs=SimpleNamespace(Processor=lambda _: None, encode=lambda *_: (None, [], [])),
             )
         )
+        self.real_infer = runtime._Classifier.infer
         self.enterContext(patch.object(runtime._Classifier, "infer", infer))
         runtime.torch.get_default_dtype.return_value = runtime.torch.float32
         runtime.torch.empty.return_value.device.type = "cpu"
@@ -1001,6 +1003,122 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 model.decide_many([2, 3])
         self.check_released()
+
+    @contextmanager
+    def batch_cache(self, profile):
+        from torifuda import experts
+        from torifuda.protocol import Invalid
+
+        def encode(_, __, n):
+            if n is None:
+                raise Invalid("invalid_request")
+            return SimpleNamespace(input_ids=range(n)), [], []
+
+        def run(items, pool):
+            seen.append(([i[0] for i in items], pool is not None, model.experts.status()["reason"]))
+            return [({"n": i[0]}, {"p": 0.123456}) for i in items]
+
+        seen = []
+        cuda = experts.torch.cuda
+        cuda.OutOfMemoryError = type("MockOOM", (RuntimeError,), {})
+        cuda.mem_get_info.return_value = (1 << 40, 0)
+        with (
+            self.runtime.classifier(self.root, format="q4", expert_cache=profile) as model,
+            patch.object(self.runtime._Classifier, "infer", self.real_infer),
+            patch.object(self.runtime, "_check_torch_settings"),
+            patch.object(self.runtime.inputs, "encode", encode),
+            patch.object(experts, "Recent", side_effect=lambda n, **kw: SimpleNamespace(slots=n)),
+            patch.object(experts, "extra_available", return_value=True),
+        ):
+            model.experts = experts.Experts(Mock(q4=True), Mock(), Mock(), Mock(), profile)
+            model._run = run
+            yield model, experts, seen
+
+    def test_sharing_reason_during_fallback_then_single_then_shared(self):
+        for profile in ("standard", "large-recent"):
+            large = profile == "large-recent"
+            reasons = ["shared_space", "shared_oom"]
+            if large:
+                reasons.append("shared_headroom")
+            for reason in reasons:
+                with self.subTest(profile=profile, reason=reason), self.batch_cache(profile) as (m, e, seen):
+                    self.assertNotIn("sharing", m.cache_status)
+                    m.decide(1)
+                    cuda = e.torch.cuda
+                    free = 0 if reason == "shared_space" else 1 << 40
+                    if reason == "shared_headroom":
+                        cuda.mem_get_info.return_value = (e.RECENT_RESERVE, 0)
+                    with (
+                        patch.object(e, "room_for", return_value=free),
+                        patch.object(e.torch, "empty") as alloc,
+                    ):
+                        if reason == "shared_oom":
+                            alloc.side_effect = cuda.OutOfMemoryError()
+                        self.assertEqual(m.decide_many([23, 24]), [{"n": 23}, {"n": 24}])
+                        self.assertEqual(alloc.call_count, int(free > 0))
+                    self.assertEqual(seen[1:], [([23], False, reason), ([24], False, reason)])
+                    self.assertEqual(m.cache_status["reason"], reason)
+                    self.assertEqual(m.cache_status["sharing"], [reason])
+                    self.assertEqual(m.cache_status["optional_ooms"], int(reason == "shared_oom"))
+                    cuda.mem_get_info.return_value = (1 << 40, 0)
+                    self.assertEqual(m.classify(3), ({"n": 3}, {"p": 0.123456}))
+                    self.assertNotIn("sharing", m.cache_status)
+                    self.assertIsNone(m.cache_status["reason"])
+                    self.assertEqual(m.cache_status["recent"], 76 if large else 16)
+                    m.decide_many([1, 2])
+                    self.assertEqual(seen[-1], ([1, 2], True, None if large else "shared"))
+                    self.assertEqual(m.cache_status["sharing"], ["shared"])
+                    self.assertEqual(m.cache_status["recent"], 76 if large else 0)
+
+    def test_mixed_sharing_groups_and_invalid_entries(self):
+        with self.batch_cache("standard") as (m, e, seen):
+            admission = []
+
+            def room(required):
+                admission.append(m.experts.reason)
+                return 0 if len(admission) == 2 else required
+
+            with patch.object(e, "room_for", room):
+                values = [2000, None, 2096, 2048, 2048, 3000, 1096, 7]
+                results = m.classify_many(values)
+            self.assertEqual(admission, [None] * 3)
+            self.assertEqual([r.get("n") for r in results], values)
+            self.assertEqual(results[1], {"error": "invalid_request"})
+            self.assertEqual(seen[1:3], [([2048], False, "shared_space")] * 2)
+            self.assertEqual(seen[-1], ([7], False, None))
+            self.assertEqual(m.cache_status["sharing"], ["shared", "shared_space", "shared"])
+            m.cache_status["sharing"].clear()
+            self.assertEqual(len(m.cache_status["sharing"]), 3)
+            self.assertEqual(m.decide_many([None]), [{"error": "invalid_request"}])
+            self.assertNotIn("sharing", m.cache_status)
+            self.assertEqual(m.decide_many([8]), [{"n": 8}])
+            self.assertNotIn("sharing", m.cache_status)
+
+    def test_reduced_cache_retention_and_retry_within_fallback(self):
+        with self.batch_cache("large-recent") as (m, e, seen):
+            with patch.object(e, "room_for", side_effect=[0, 1 << 40, 1 << 40]) as room:
+                m.decide_many([1, 2])
+                self.assertEqual(m.cache_status["sharing"], ["large_space"])
+                m.decide(3)
+                self.assertEqual((m.cache_status["recent"], m.cache_status["reason"]), (16, "large_space"))
+                room.assert_called_once()
+                m.decide(769)
+                self.assertEqual((m.cache_status["recent"], m.cache_status["reason"]), (0, "long_input"))
+                m.decide_many([4, 5])
+                self.assertEqual(m.cache_status["recent"], 76)
+                self.assertEqual(m.cache_status["sharing"], ["shared"])
+            m.decide(769)
+            with (
+                patch.object(e, "room_for", side_effect=[0, 1 << 40]),
+                patch.object(e, "extra_available", return_value=False),
+            ):
+                m.decide_many([6, 7])
+            self.assertEqual(seen[-2:], [([6], False, "large_space"), ([7], False, "large_space")])
+            self.assertEqual(m.cache_status["recent"], 76)
+            self.assertEqual(m.cache_status["sharing"], ["large_space"])
+            m.decide_many([8])
+            self.assertIsNone(m.cache_status["reason"])
+            self.assertNotIn("sharing", m.cache_status)
 
     def test_recent_pool_admission_preserves_cache(self):
         e = importlib.import_module("torifuda.experts")

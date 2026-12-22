@@ -161,16 +161,20 @@ class _Classifier:
     def __init__(self):
         self.lock = threading.Lock()
         self.active = self.finished = False
+        self._sharing = []
         self.stream = self.copy_stream = self.k = self.executor = self.cpu_pool = None
         self.failed_frames = None
 
     @property
     def cache_status(self):
-        """Snapshot of the configured and effective per-layer capacity."""
+        """Per-layer capacity and any sharing decisions in the last call."""
         with self.lock:
             if not self.active:
                 raise RuntimeError("Classifier closed")
-            return self.experts.status()
+            status = self.experts.status()
+            if self._sharing:
+                status["sharing"] = self._sharing.copy()
+            return status
 
     def load(self, root, format, cpu_isa, expert_cache):
         # Reject stale libraries before reading model code or moving weights.
@@ -251,6 +255,7 @@ class _Classifier:
     def classify(self, request):
         with self._execution():
             item = inputs.encode(self.schema, self.processor, request)
+            self._sharing.clear()
             with self._inference():
                 return self.infer(request, *item)
 
@@ -270,6 +275,7 @@ class _Classifier:
         if not 1 <= len(batch) <= 8:
             raise ValueError("Expected a list of 1 to 8 requests")
         with self._execution():
+            self._sharing.clear()
             results = [None] * len(batch)
             for group, tokens in self._groups(batch, results):
                 with self._inference():
@@ -289,13 +295,16 @@ class _Classifier:
             self.experts.prepare(len(items[0][1].input_ids))
         pool = self.experts.shared_pool(tokens)
         if pool is not None:
+            self._sharing.append("shared")
             return self._run(items, pool)
+        fallback = self.experts.reason
+        self._sharing.append(fallback)
         if recent:
             # Already prepared. Do not try a failed allocation twice for
             # this request. Subsequent requests follow normal serial policy.
             first = self._run(items[:1], None)
-            return first + [self.infer(*item) for item in items[1:]]
-        return [self.infer(*item) for item in items]
+            return first + [self.infer(*item, fallback=fallback) for item in items[1:]]
+        return [self.infer(*item, fallback=fallback) for item in items]
 
     def _groups(self, requests, results):
         recent = self.experts.requested == "large-recent"
@@ -327,8 +336,8 @@ class _Classifier:
         if group:
             yield group, tokens
 
-    def infer(self, request, encoded, images, dims):
-        self.experts.prepare(len(encoded.input_ids))
+    def infer(self, request, encoded, images, dims, *, fallback=None):
+        self.experts.prepare(len(encoded.input_ids), fallback=fallback)
         return self._run([(request, encoded, images, dims)], None)[0]
 
     def _start(self, encoded, images, dims):
