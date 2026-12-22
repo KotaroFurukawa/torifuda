@@ -264,11 +264,12 @@ class _Classifier:
             raise
 
     def classify_many(self, requests):
-        """Like decide_many, including raw probabilities for the CLI."""
-        if not isinstance(requests, list) or not 1 <= len(requests) <= 8:
+        """Like decide_many, with unrounded probabilities in each successful entry."""
+        # Snapshot at most one extra item to detect overflow, even for list subclasses.
+        batch = list.__getitem__(requests, slice(9)) if isinstance(requests, list) else []
+        if not 1 <= len(batch) <= 8:
             raise ValueError("Expected a list of 1 to 8 requests")
         with self._execution():
-            batch = requests.copy()
             results = [None] * len(batch)
             for group, tokens in self._groups(batch, results):
                 with self._inference():

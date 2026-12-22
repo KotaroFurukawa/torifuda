@@ -752,6 +752,50 @@ class LifecycleTests(unittest.TestCase):
             model.decide_many([{}])
         self.check_released()
 
+    def test_batch_snapshot_is_bounded_and_used_for_execution(self):
+        from torifuda.protocol import Invalid
+
+        def encode(_, __, item):
+            if item is None:
+                raise Invalid("invalid_request")
+            return None, [], []
+
+        class Oversized(list):
+            def copy(self):
+                raise AssertionError("unbounded copy")
+
+            def __len__(self):
+                return 1
+
+        with self.session() as model, patch.object(self.runtime.inputs, "encode", side_effect=encode) as fn:
+            record = {"state": ["x"]}
+            for call, ok in (
+                (model.classify_many, {"ok": True, "raw": {}}),
+                (model.decide_many, {"ok": True}),
+            ):
+                for invalid in (None, (), {}, [], [record] * 9, Oversized([record] * 100_000)):
+                    with self.assertRaises(ValueError):
+                        call(invalid)
+                fn.assert_not_called()
+                for size in (0, 9):
+                    batch = [record]
+
+                    def change(items=batch, n=size):
+                        items[:] = [None] * n
+
+                    with (
+                        self.subTest(call=call.__name__, size=size),
+                        patch.object(self.runtime, "check_environment", change),
+                    ):
+                        self.assertEqual(call(batch), [ok])
+                        self.assertEqual(len(batch), size)
+                        self.assertIs(fn.call_args.args[-1], record)
+                self.assertEqual(call([record, None] * 4), [ok, {"error": "invalid_request"}] * 4)
+                self.assertEqual(call([record]), [ok])
+                self.assertEqual(fn.call_count, 11)
+                fn.reset_mock()
+        self.check_released()
+
     def test_batch_fatal_closes_classifier(self):
         with self.session() as model:
             self.failures["infer"] = RuntimeError("CUDA")
