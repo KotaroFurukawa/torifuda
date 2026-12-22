@@ -284,8 +284,8 @@ Free memory can change during execution. These checks cannot guarantee inference
 Check `expert_cache` in the startup message and `model.cache_status` in Python. `requested` selects the
 profile, `base` and `recent` count allocated slots, and `short_limit` is the requested optional capacity.
 `reason` starts at `not_started` and changes to null on full allocation, `long_input` on release or
-a space, headroom or allocation failure code on fallback. `optional_ooms` counts optional allocation
-failures. With either large profile, the CLI and server also report changes on stderr.
+a space, headroom or allocation failure code on fallback. `optional_ooms` counts failed allocations
+of the optional short cache or shared buffer. With either large profile, the CLI and server also report changes on stderr.
 
 ### Python startup
 
@@ -469,7 +469,39 @@ Pass `decide_many` a list of the same dictionaries you would pass to `decide`. I
 
 An input above 4,096 tokens including its image gets `too_many_tokens`. If only the sum exceeds the limit, the runtime splits the group in order. A single input or a one-item tail uses the usual single path.
 
-With the standard Q4 cache, groups with at least two valid inputs after splitting share expert weight transfers within each layer. The 68 base slots stay in place. Torifuda releases the 16 optional short-input slots and uses 432 MiB for one layer. The next short single input restores those slots if space allows. Groups that cannot reserve the shared buffer, BF16 and nonstandard Q4 caches use sequential inference. GPU failures during inference are not retried.
+With the standard Q4 cache, groups with at least two valid inputs after splitting share expert weight transfers within each layer. The 68 base slots stay in place. Torifuda releases the 16 optional short-input slots and uses 432 MiB for one layer. The next short single input restores those slots if space allows. BF16 and Q4 `large-base` run sequentially. Groups that cannot reserve the shared buffer also run sequentially. Torifuda never retries a GPU failure during inference.
+
+### Combine the short cache and shared transfers on a large GPU (development build)
+
+With Q4 and `large-recent`, Torifuda groups valid inputs in order if each has at most 768 tokens including its image. Groups of two or more within 4,096 tokens keep 68 base and 76 short slots. Each missing expert transfers once per layer and group, including on the first call. No extra warm-up is required. An input of 769–4,096 tokens runs alone after the preceding group. The next short group tries to allocate the short cache again.
+
+Use the `inputs.jsonl` above or try four inputs in Python. Successful `classify_many` entries include unrounded probabilities in `raw`. Use `decide_many` for answers and usage alone.
+
+```bash
+uv run --frozen --offline torifuda batch --source "$CLEF2_Q4" --format q4 \
+  --expert-cache large-recent --batch-size 4 < inputs.jsonl
+```
+
+```bash
+uv run --frozen --offline python - "$CLEF2_Q4" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+from torifuda.runtime import classifier
+
+item = json.loads(Path("joint.json").read_bytes())
+texts = ["Buy shoes", "Return a shirt", "Change my address", "Cancel the order"]
+requests = [{**item, "state": text} for text in texts]
+with classifier(Path(sys.argv[1]), format="q4", expert_cache="large-recent") as model:
+    for reply in model.classify_many(requests):
+        print(reply)
+    print(model.cache_status, file=sys.stderr)
+PYTHON
+```
+
+Allow 5,130 MiB for the short cache, 432 MiB for shared transfers and headroom of 1,024 MiB plus 128 KiB per token in the group. With 16 or zero short slots, requests run sequentially. Even with 76 slots, insufficient free space (`shared_space`), low headroom after allocation (`shared_headroom`) or an allocation failure (`shared_oom`) causes the group to run sequentially. Torifuda keeps the short cache and checks sharing again on the next group.
+
+Use the standard cache on 12 GiB cards. With images already available on a larger GPU, start with four and compare eight if throughput matters most. Each input waits for the entire group. The figures below are for the standard cache.
 
 ### Choose a group size
 

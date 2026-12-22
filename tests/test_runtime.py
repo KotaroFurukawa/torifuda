@@ -994,3 +994,33 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(instance.optional_ooms, 1)
             self.assertIs(instance.recent, cache)
             self.assertEqual(instance.report.call_count, 4)
+
+    def test_recent_valid_width_and_internal_failure(self):
+        def encode(_, __, request):
+            return SimpleNamespace(input_ids=[1]), [], []
+
+        with (
+            self.runtime.classifier(self.root, format="q4", expert_cache="large-recent") as model,
+            patch.object(self.runtime.inputs, "encode", side_effect=encode),
+        ):
+            model.experts.prepare = Mock()
+            model.experts.shared_pool = Mock(return_value=Resource())
+            model._run = Mock(side_effect=lambda items, _: [({"n": item[0]}, {}) for item in items])
+            for width in (0, 9):
+                with self.assertRaises(ValueError):
+                    model.classify_many(list(range(width)))
+            self.assertEqual(model.decide_many([1]), [{"ok": True}])
+            model.experts.shared_pool.assert_not_called()
+            for width in range(2, 9):
+                values = list(range(width))
+                reply = model.decide_many(values)
+                self.assertEqual(reply, [{"n": v} for v in values])
+                self.assertEqual(values, list(range(width)))
+                model.experts.shared_pool.assert_called_with(width)
+            model._run.side_effect = RuntimeError("after transfer")
+            with self.assertRaisesRegex(RuntimeError, "after transfer"):
+                model.decide_many([1, 2])
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                model.decide_many([1, 2])
+            self.assertEqual(self.events.count("infer"), 1)
+        self.check_released()

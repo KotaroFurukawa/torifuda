@@ -600,3 +600,30 @@ class Batch(unittest.TestCase):
             for size in (1, 4, 8):
                 self.assertEqual(cli.main(args + ["--batch-size", str(size)]), 0)
                 self.assertEqual(run.call_args.args[0].batch_size, size)
+
+    def test_large_recent_flag_and_bounded_rows(self):
+        good = encode(body(id="same"))
+        for width in range(1, 9):
+            args = [
+                "batch",
+                "--source",
+                ".",
+                "--format",
+                "q4",
+                "--expert-cache",
+                "large-recent",
+                "--batch-size",
+                str(width),
+            ]
+            with patch.object(cli, "run", return_value=0) as run:
+                self.assertEqual(cli.main(args), 0)
+                selected = run.call_args.args[0]
+                self.assertEqual((selected.expert_cache, selected.batch_size), ("large-recent", width))
+            for count in (0, 1, 2, 3, 4, 5, 7, 8, 9):
+                status, rows, many = self.send((good * count).rstrip(), width)
+                self.assertEqual((status, len(rows)), (0, count))
+                self.assertTrue(all(row["id"] == "same" for row in rows))
+                self.assertEqual(
+                    [len(c.args[0]) for c in many.call_args_list],
+                    [min(width, count - start) for start in range(0, count, width)],
+                )

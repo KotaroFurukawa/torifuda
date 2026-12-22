@@ -281,7 +281,7 @@ uv run --frozen --offline torifuda serve --format q4 --source "$CLEF2_Q4" --port
 起動通知の `expert_cache` と Python の `model.cache_status` で、指定名 `requested`、
 確保した `base`・`recent`、短文用の上限 `short_limit` を確認できます。`reason` は初回前が
 `not_started`、全枠確保時が null、長文時が `long_input` で、縮退時は容量・余裕不足や割当失敗の理由が入ります。
-`optional_ooms` は短文枠のメモリ不足による割当失敗の累計です。増設指定時の CLI・サーバーは状態変化も標準エラーに出します。
+`optional_ooms` は短文枠や共有領域のメモリ不足による割当失敗の累計です。増設指定時の CLI・サーバーは状態変化も標準エラーに出します。
 
 ### Python の起動時間
 
@@ -461,7 +461,39 @@ PY
 
 各入力で画像込み 4,096 トークンを超えると `too_many_tokens` です。合計だけが超える場合は順序を保って分けます。単独と 1 件の端数は通常の単独経路を使います。
 
-Q4 の標準設定では、分割後に有効な入力が 2 件以上あると、層ごとに Expert の重みをまとめて GPU に転送します。基本 68 枠を保ち、短文用の 16 枠をいったん解放して 1 層分（432 MiB）を使います。次の短い単独入力で空きがあれば 16 枠に戻ります。空きが足りず共有領域を用意できない組、BF16、Q4 の標準以外のキャッシュ設定は順番に 1 件ずつ処理します。実行中の GPU 障害は再試行しません。
+Q4 の標準設定では、分割後に有効な入力が 2 件以上あると、層ごとに Expert の重みをまとめて GPU に転送します。基本 68 枠を保ち、短文用の 16 枠をいったん解放して 1 層分（432 MiB）を使います。次の短い単独入力で空きがあれば 16 枠に戻ります。BF16 と Q4 の `large-base` は逐次処理です。共有領域を確保できない組も逐次処理に戻ります。計算開始後の GPU 障害は再試行しません。
+
+### 大容量 GPU で短文用キャッシュと転送共有を併用する（開発版）
+
+Q4 で `large-recent` を指定すると、画像込みで各 768 トークン以下の有効な入力を順にまとめます。2 件以上で合計 4,096 トークン以内の組は、基本 68 枠と短文用 76 枠を保持し、同じ層の不足分を Expert ごとに 1 回だけ転送します。初回から使え、追加の予熱は不要です。769〜4,096 トークンの入力は先行する組の後に単独で処理し、次の短い組で短文枠を再確保します。
+
+次は上で作った `inputs.jsonl` と、Python での 4 件の例です。`classify_many` は成功時に丸め前の確率 `raw` も返します。回答と使用量だけでよければ `decide_many` を使います。
+
+```bash
+uv run --frozen --offline torifuda batch --source "$CLEF2_Q4" --format q4 \
+  --expert-cache large-recent --batch-size 4 < inputs.jsonl
+```
+
+```bash
+uv run --frozen --offline python - "$CLEF2_Q4" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+from torifuda.runtime import classifier
+
+item = json.loads(Path("joint.json").read_bytes())
+texts = ["Buy shoes", "Return a shirt", "Change my address", "Cancel the order"]
+requests = [{**item, "state": text} for text in texts]
+with classifier(Path(sys.argv[1]), format="q4", expert_cache="large-recent") as model:
+    for reply in model.classify_many(requests):
+        print(reply)
+    print(model.cache_status, file=sys.stderr)
+PYTHON
+```
+
+短文用 5,130 MiB に加え、共有用 432 MiB と、1,024 MiB ＋ 合計トークン数 × 128 KiB の余裕を見込みます。短文用が 16 枠か 0 枠に縮退したときは逐次処理です。76 枠でも共有用の空き不足（`shared_space`）、確保後の余裕不足（`shared_headroom`）、割当失敗（`shared_oom`）では短文枠を残して逐次処理し、次の組で共有を再判定します。
+
+12 GiB 機では標準設定を推奨します。すでに揃った画像を処理するなら、まず 4 件で試し、処理量を優先するときは 8 件と比較してください。待ち時間には組全体の処理が含まれます。以下の数値は標準設定の測定です。
 
 ### 件数を選ぶ
 
