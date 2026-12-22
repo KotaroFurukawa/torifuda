@@ -3,7 +3,6 @@
 import argparse
 import json
 import sys
-from contextlib import contextmanager
 from itertools import batched
 from pathlib import Path
 
@@ -144,21 +143,14 @@ def run(args):
         from .runtime import classifier
 
         # Let the HTTP owner observe stop signals after imports, before loading weights.
-        return session(classifier)
-
-    @contextmanager
-    def session(classifier):
-        with classifier(
+        return classifier(
             args.source,
             trust=args.trust_model_code,
             warm=args.warm and args.command != "serve",
             format=args.format,
             cpu_isa=args.cpu_isa,
             expert_cache=args.expert_cache,
-        ) as model:
-            if args.expert_cache != "standard":
-                model.experts.report = lambda status: emit(sys.stderr, {"expert_cache": status})
-            yield model
+        )
 
     if args.command == "serve":
         from .http import serve as http_serve

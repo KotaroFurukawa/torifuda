@@ -264,7 +264,6 @@ class LifecycleTests(unittest.TestCase):
         cuda.memory_allocated.return_value = 1 << 30
         threshold = (5130 + 1024) << 20
         instance = e.Experts(Mock(q4=True), Mock(), Mock(), Mock(), "large-recent")
-        instance.report = Mock()
         with patch.object(e, "Recent", side_effect=lambda n, **kw: SimpleNamespace(slots=n)) as allocate:
             cuda.mem_get_info.side_effect = [(threshold - 1, 0), (threshold - 1, 0), (2100 << 20, 0)]
             instance.prepare(768)
@@ -279,8 +278,9 @@ class LifecycleTests(unittest.TestCase):
                     "optional_ooms": 0,
                 },
             )
+            previous = instance.status()
             instance.prepare(1)
-            instance.report.assert_called_once()
+            self.assertEqual(instance.status(), previous)
             self.assertEqual(allocate.call_count, 1)
             instance.prepare(769)
             self.assertIsNone(instance.recent)
@@ -964,7 +964,6 @@ class LifecycleTests(unittest.TestCase):
         cuda.empty_cache = Mock()
         cuda.OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
         instance = e.Experts(Mock(q4=True), Mock(), Mock(), Mock(), "large-recent")
-        instance.report = Mock()
         reserve = e.RECENT_RESERVE + (4096 << 17)
         with patch.object(e, "room_for") as free, patch.object(e.torch, "empty") as create:
             for cache in (None, SimpleNamespace(slots=16)):
@@ -993,7 +992,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertIsNone(instance.reason)
             self.assertEqual(instance.optional_ooms, 1)
             self.assertIs(instance.recent, cache)
-            self.assertEqual(instance.report.call_count, 4)
+            self.assertEqual(instance.status()["recent"], 76)
 
     def test_recent_valid_width_and_internal_failure(self):
         def encode(_, __, request):

@@ -69,8 +69,6 @@ def extra_available(q4):
 
 
 class Experts:
-    report = None
-
     def __init__(self, files, kernels, pool, copy_stream, expert_cache="standard"):
         self.k = kernels
         self.files = files
@@ -126,10 +124,7 @@ class Experts:
 
     def prepare(self, tokens):
         self.reset()
-        previous = self.status() if self.report else None
         self._prepare_recent(tokens)
-        if self.report and previous != self.status():
-            self.report(self.status())
 
     def shared_pool(self, tokens):
         """Admit a group before inference. Only optional allocation can fall back."""
@@ -142,12 +137,9 @@ class Experts:
             self.recent = None
             self.reason = "shared"
             self.reset()
-        previous = self.status() if recent and self.report else None
         pool, reason = self._allocate_pool(tokens, recent)
         if recent:
             self.reason = reason
-            if self.report and previous != self.status():
-                self.report(self.status())
         return pool
 
     def _allocate_pool(self, tokens, recent):

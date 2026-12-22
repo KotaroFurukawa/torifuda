@@ -6,7 +6,6 @@ import os
 import select
 import signal
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -17,6 +16,7 @@ from http.client import HTTPResponse
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from test_cache_io import after_ready, classifier, initial, process, runtime_module
 from test_http import decide, sample
 
 from torifuda import cli, cuda, http
@@ -24,7 +24,7 @@ from torifuda import cli, cuda, http
 LIMIT = 20
 
 
-def child(mode, port):
+def child(mode, port, cache):
     """Run the CLI with the real listener, handlers, queue and signal handlers."""
     owner = threading.get_ident()
     baseline = len(os.listdir("/proc/self/fd"))
@@ -82,13 +82,22 @@ def child(mode, port):
             event("importing")
             await_stop()
 
+    def infer(request, status, shared):
+        response = predict(request)
+        return response, response.pop("raw")
+
     @contextmanager
-    def factory(*args, **kwargs):
+    def factory(*args, expert_cache, **kwargs):
         assert threading.get_ident() == owner
         if mode == "loading":
             event("loading")
             await_stop()
         try:
+            if cache:
+                assert expert_cache == cache
+                with classifier(cache, infer) as model:
+                    yield model
+                return
             yield SimpleNamespace(
                 decide=predict,
                 cpu_isa="mock",
@@ -110,15 +119,18 @@ def child(mode, port):
         event("upload deadline")
         expire(handler)
 
+    runtime = runtime_module() if cache else SimpleNamespace(classifier=None)
+    options = ["--format", "q4", "--expert-cache", cache] if cache else []
     with (
         patch.object(http.Handler, "expire", timed_out),
         patch.object(http, "Server", Observed),
         patch.object(cli, "check_cpu"),
         patch.object(cli, "check_environment"),
         patch.object(cuda, "load_torch", load_torch),
-        patch.dict(sys.modules, {"torifuda.runtime": SimpleNamespace(classifier=factory)}),
+        patch.dict(sys.modules, {"torifuda.runtime": runtime}),
+        patch.object(runtime, "classifier", factory),
     ):
-        result = cli.main(["serve", "--source", ".", "--port", port])
+        result = cli.main(["serve", "--source", ".", "--port", port, *options])
     assert server.socket.fileno() == -1 and not server.pending
     assert all(server.slots.acquire(False) for _ in range(http.CONNECTIONS))
     assert threading.active_count() == 1
@@ -135,43 +147,46 @@ class LoopbackTests(unittest.TestCase):
         self.assertEqual(self.line(self.proc.stdout), event)
 
     @contextmanager
-    def running(self, mode, port=0):
-        with subprocess.Popen(
-            [sys.executable, "-B", __file__, mode, str(port)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        ) as self.proc:
-            try:
-                bound = int(self.line(self.proc.stdout))
-                self.address = http.HOST, bound
-                self.assertEqual(port or bound, bound)
-                if mode not in ("importing", "loading"):
-                    message = self.line(self.proc.stderr)
-                    self.assertTrue(message.startswith("{"), message)
-                    self.assertEqual(
-                        json.loads(message),
-                        {
-                            "ready": True,
-                            "port": bound,
-                            "cpu_isa": "mock",
-                            "format": "bf16",
-                            "gpu": {"capability": "8.9"},
-                            "expert_cache": {"requested": "standard"},
-                        },
-                    )
-                yield
-                out, err = self.proc.communicate(timeout=LIMIT)
-                failed = mode == "failure"
-                self.assertEqual(err, b"torifuda: serve failed (RuntimeError)\n" if failed else b"")
-                self.assertEqual(out, b"" if mode == "importing" else b"closed\n")
-                self.assertEqual(self.proc.returncode, int(failed))
-                self.refused()
-            finally:
-                if self.proc.poll() is None:
-                    self.proc.kill()
-                    self.proc.wait(timeout=LIMIT)
+    def running(self, mode, port=0, *, cache="", pipe="normal"):
+        with process(__file__, mode, str(port), cache) as (self.proc, errors, writer):
+            line = self.line(self.proc.stdout)
+            if not line:
+                writer.close()
+                self.fail(self.line(errors))
+            bound = int(line)
+            self.address = http.HOST, bound
+            self.assertEqual(port or bound, bound)
+            if mode not in ("importing", "loading"):
+                message = self.line(errors)
+                self.assertTrue(message.startswith("{"), message)
+                self.assertEqual(
+                    json.loads(message),
+                    {
+                        "ready": True,
+                        "port": bound,
+                        "cpu_isa": "mock",
+                        "format": "q4" if cache else "bf16",
+                        "gpu": {"capability": "8.9"},
+                        "expert_cache": initial(cache) if cache else {"requested": "standard"},
+                    },
+                )
+            padding = after_ready(errors, writer, pipe)
+            yield
+            if mode != "importing":
+                self.expect("closed")
+            failed = mode == "failure"
+            if failed and padding:
+                # The HTTP failure and model close must precede draining.
+                # The final, mandatory CLI error still needs a reader.
+                self.assertEqual(errors.read(len(padding)), padding)
+                padding = b""
+            self.assertEqual(self.proc.wait(timeout=LIMIT), int(failed))
+            self.assertEqual(self.proc.stdout.read(), b"")
+            if not errors.closed:
+                self.assertEqual(
+                    errors.read(), b"torifuda: serve failed (RuntimeError)\n" if failed else padding
+                )
+            self.refused()
 
     def refused(self):
         with socket.socket() as sock:
@@ -262,14 +277,17 @@ class LoopbackTests(unittest.TestCase):
 
     def test_stop_drains_only_running_and_rejects_new_work(self):
         with self.running("stop"):
-            current, waiting = self.hold()
-            self.proc.terminate()
-            for sock in waiting:
-                self.response(sock, 503, "unavailable")
-            self.response(self.connect(), 503)
-            self.release()
-            self.expect("done 0")
-            self.response(current, 200)
+            self.check_stop()
+
+    def check_stop(self):
+        current, waiting = self.hold()
+        self.proc.terminate()
+        for sock in waiting:
+            self.response(sock, 503, "unavailable")
+        self.response(self.connect(), 503)
+        self.release()
+        self.expect("done 0")
+        self.response(current, 200)
 
     def test_full_fifo_and_disconnect(self):
         with self.running("fifo"):
@@ -288,24 +306,48 @@ class LoopbackTests(unittest.TestCase):
 
     def test_running_and_queued_timeouts_free_slots(self):
         with self.running("timeout"):
-            current, waiting = self.hold()
-            for sock in [current, *waiting]:
-                self.response(sock, 504, "decision_timeout")
-            retry = self.queue(5)
-            self.release()
-            for event in ("done 0", "start 5", "done 5"):
-                self.expect(event)
-            self.response(retry, 200)
-            self.proc.terminate()
+            self.check_timeout()
+
+    def check_timeout(self):
+        current, waiting = self.hold()
+        for sock in [current, *waiting]:
+            self.response(sock, 504, "decision_timeout")
+        retry = self.queue(5)
+        self.release()
+        for event in ("done 0", "start 5", "done 5"):
+            self.expect(event)
+        self.response(retry, 200)
+        self.proc.terminate()
 
     def test_failure(self):
         with self.running("failure"):
-            current, waiting = self.hold()
-            self.release()
-            self.expect("failed")
-            self.response(current, 500, "decision_failed")
-            for sock in waiting:
-                self.response(sock, 503, "unavailable")
+            self.check_failure()
+
+    def check_failure(self):
+        current, waiting = self.hold()
+        self.release()
+        self.expect("failed")
+        self.response(current, 500, "decision_failed")
+        for sock in waiting:
+            self.response(sock, 503, "unavailable")
+
+    def test_cache_changes_stop_and_restart(self):
+        port = 0
+        for cache in ("standard", "large-base", "large-recent"):
+            for pipe in ("normal", "full", "closed"):
+                with self.subTest(cache=cache, pipe=pipe), self.running("stop", port, cache=cache, pipe=pipe):
+                    port = self.address[1]
+                    for n in (768, 769, 768):
+                        self.response(self.queue(n), 200)
+                        self.expect(f"start {n}")
+                        self.expect(f"done {n}")
+                    self.check_stop()
+
+    def test_full_pipe_timeout_and_failure(self):
+        with self.running("timeout", cache="large-recent", pipe="full"):
+            self.check_timeout()
+        with self.running("failure", self.address[1], cache="large-recent", pipe="full"):
+            self.check_failure()
 
     def test_ninth_connection(self):
         with self.running("connections"):
