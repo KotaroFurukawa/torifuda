@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import subprocess
 import sys
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
@@ -587,8 +588,76 @@ class Batch(unittest.TestCase):
             cli.batch(model, stream, out, 2)
         self.assertEqual(stream.read(), good)
         self.assertEqual(len(out.getvalue().splitlines()), 2)
-        self.assertIn("line 3", err.getvalue())
+        self.assertIn("sender could not confirm write and flush for line 3", err.getvalue())
         self.assertNotIn("private", err.getvalue())
+
+    def test_late_short_write_and_failed_flush(self):
+        class Sink(io.StringIO):
+            def __init__(self, failure):
+                super().__init__()
+                self.failure = failure
+
+            def write(self, data):
+                if self.getvalue().count("\n") == 3 and self.failure != "flush":
+                    written = super().write(data[:3])
+                    if self.failure == "raise":
+                        raise OSError("private")
+                    return written
+                return super().write(data)
+
+            def flush(self):
+                if self.failure == "flush" and self.getvalue().count("\n") == 4:
+                    raise OSError("private")
+
+        good = encode(body(id="same"))
+        for failure in ("short", "raise", "flush"):
+            model, out, err = Mock(), Sink(failure), io.StringIO()
+            model.classify_many.return_value = [{"n": i} for i in range(3)]
+            stream = io.BytesIO(good + b"!\n" + good * 3)
+            with self.subTest(failure=failure), redirect_stderr(err), self.assertRaises(OSError):
+                cli.batch(model, stream, out, 4)
+            model.classify_many.assert_called_once()
+            self.assertEqual(stream.read(), good)
+            *complete, tail = out.getvalue().split("\n")
+            rows = list(map(json.loads, complete))
+            self.assertEqual(
+                rows[:3],
+                [
+                    {"id": "same", "n": 0},
+                    {"line": 2, "error": "invalid_json"},
+                    {"id": "same", "n": 1},
+                ],
+            )
+            if failure == "flush":
+                self.assertEqual((rows[3:], tail), ([{"id": "same", "n": 2}], ""))
+            else:
+                self.assertEqual((len(rows), len(tail)), (3, 3))
+            self.assertEqual(
+                err.getvalue(),
+                "torifuda: batch stopped, sender could not confirm write and flush for line 4\n",
+            )
+
+    def test_direct_exit_can_leave_no_diagnostic(self):
+        code = """
+import os, sys
+from torifuda import cli
+class Model:
+    def classify_many(self, requests):
+        if len(requests) == 1:
+            os._exit(17)
+        return [{"n": 1}, {"n": 2}]
+cli.batch(Model(), sys.stdin.buffer, sys.stdout, 2)
+"""
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            cwd=HERE / "src",
+            input=encode(body()) * 3,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual((child.returncode, child.stderr), (17, b""))
+        self.assertEqual(child.stdout, encode({"n": 1}) + encode({"n": 2}))
 
     def test_size_and_flags(self):
         with patch.object(cli, "run", return_value=0) as run, redirect_stderr(io.StringIO()):

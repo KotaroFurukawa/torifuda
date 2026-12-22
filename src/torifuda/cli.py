@@ -74,7 +74,7 @@ def requests(stream, output, *, single=False, image=None):
 
 def batch(model, stream, output, size):
     status = 0
-    first_unsent = 1
+    first_unconfirmed = 1
     try:
         for rows in batched(parsed(stream), size):
             # Keep parse errors in their original slots. IDs need not be unique.
@@ -89,17 +89,23 @@ def batch(model, stream, output, size):
                     status = 2
                     item["line"] = line
                 emit(output, item)
-                first_unsent += 1
+                first_unconfirmed = line + 1
             # Release parsed image strings before reading the next group.
             del rows, valid, request
     except BaseException:
-        print(f"torifuda: batch output incomplete from line {first_unsent}", file=sys.stderr)
+        print(
+            f"torifuda: batch stopped, sender could not confirm write and flush for line {first_unconfirmed}",
+            file=sys.stderr,
+        )
         raise
     return status
 
 
 def emit(output, answer):
-    print(json.dumps(answer, allow_nan=False), file=output, flush=True)
+    line = json.dumps(answer, allow_nan=False) + "\n"
+    if output.write(line) != len(line):
+        raise OSError("Short write to output")
+    output.flush()
 
 
 def decisions(model, rows, output):
