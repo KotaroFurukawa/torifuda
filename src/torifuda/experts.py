@@ -395,7 +395,9 @@ class Experts:
             i, cache = ready[j]
             apply(i, cache, index=indices[i * self.tile : (i + 1) * self.tile])
 
-        threads = 4 if short else 6
+        # Four workers can keep up with Q4 transfers even on long inputs.
+        # Keep the larger BF16 tiles on their original schedule.
+        threads = 4 if self.q4 or short else 6
         done = 0
         for i, selected in pending:
             if i in deferred:

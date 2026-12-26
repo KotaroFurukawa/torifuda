@@ -9,10 +9,25 @@ import threading
 from collections import OrderedDict
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.metadata import PackageNotFoundError, version
 from socketserver import ThreadingMixIn
-from time import monotonic
+from time import monotonic, perf_counter
+from typing import NamedTuple
 
-from .protocol import LINE_LIMIT, MODEL, Invalid, parse, validate
+from .protocol import (
+    BUDGET,
+    CONTEXT,
+    IMAGE_LIMIT,
+    LINE_LIMIT,
+    MAX_CHOICES,
+    MAX_LEVELS,
+    MAX_QUESTIONS,
+    MODEL,
+    PIXELS,
+    Invalid,
+    parse,
+    validate,
+)
 
 HOST = "127.0.0.1"
 ALIASES = (MODEL, "jev-latest", "openjev-latest")
@@ -22,13 +37,28 @@ WAITING = 4
 CONNECTIONS = 8
 
 
-def systemone(model, data):
+READ_PATHS = ("/health", "/v1/models", "/props", "/metrics")
+DECIDE = "/v1/systemone"
+COUNT = "/v1/systemone/count_tokens"
+
+
+class CountRequest(NamedTuple):
+    body: bytes
+
+
+def systemone(model, data, *, count=False):
     request = parse(data)
     name = request.get("model", MODEL)
     if name not in ALIASES:
         raise Invalid("invalid_model")
     request["model"] = MODEL
+    if "files" in request:
+        if "images" in request:
+            raise Invalid("invalid_images")
+        request["images"] = request.pop("files")
     validate(request)
+    if count:
+        return {"model": name, "usage": model.count_tokens(request)}
     answer = model.decide(request)
     usage = answer["usage"]
     return {
@@ -46,31 +76,49 @@ class Handler(BaseHTTPRequestHandler):
         pass  # Even the path and request line may contain user input.
 
     def send_error(self, code, message=None, explain=None):
-        self.reply(405 if code == 501 else code, {"error": "invalid_http"})
+        if code == 501:  # BaseHTTPRequestHandler has no handler for this method.
+            if not self.local_request():
+                return
+            if self.path not in (*READ_PATHS, DECIDE, COUNT):
+                return self.reply(404, {"error": "unknown_path"})
+            code = 405
+        self.reply(code, {"error": "invalid_http"})
 
     def reply(self, code, body):
         self.close_connection = True
-        data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode()
+        if isinstance(body, bytes):
+            mime = "text/plain; version=0.0.4; charset=utf-8"
+            data = body
+        else:
+            mime = "application/json"
+            data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode()
         self.send_response_only(code)
-        self.send_header("Content-Type", "application/json")
+        if code == 405:
+            self.send_header("Allow", "GET" if self.path in READ_PATHS else "POST")
+        self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def handle(self):
         # socket.settimeout is an idle timeout. Also bound the entire upload.
         self.deadline = monotonic() + IO_SECONDS
         self.expired = False
         timer = threading.Timer(IO_SECONDS, self.expire)
-        self.upload = timer
         timer.start()
+        self.upload = timer
         try:
             super().handle()
         finally:
-            timer.cancel()
-            timer.join()
+            try:
+                timer.cancel()
+                timer.join()
+            finally:
+                # Timer retains the bound expire callback after joining.
+                self.upload = None
 
     def expire(self):
         self.expired = True
@@ -79,15 +127,39 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def do_POST(self):
+    def local_request(self):
         headers = self.headers
-        if self.path != "/v1/systemone":
-            return self.reply(404, {"error": "unknown_path"})
         hosts = headers.get_all("Host", [])
         if len(hosts) != 1 or hosts[0].lower() not in self.server.hosts or "Origin" in headers:
-            return self.reply(403, {"error": "local_only"})
+            self.reply(403, {"error": "local_only"})
+            return False
         if "Transfer-Encoding" in headers or "Content-Encoding" in headers:
-            return self.reply(400, {"error": "unsupported_encoding"})
+            self.reply(400, {"error": "unsupported_encoding"})
+            return False
+        return True
+
+    def do_GET(self):
+        if not self.local_request():
+            return
+        if self.path in (DECIDE, COUNT):
+            return self.reply(405, {"error": "invalid_http"})
+        if self.path not in READ_PATHS:
+            return self.reply(404, {"error": "unknown_path"})
+        if self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+            return self.reply(400, {"error": "unexpected_body"})
+        self.upload.cancel()
+        if self.expired or monotonic() >= self.deadline:
+            return self.reply(408, {"error": "upload_timeout"})
+        self.reply(*self.server.describe(self.path))
+
+    def do_POST(self):
+        headers = self.headers
+        if not self.local_request():
+            return
+        if self.path in READ_PATHS:
+            return self.reply(405, {"error": "invalid_http"})
+        if self.path not in (DECIDE, COUNT):
+            return self.reply(404, {"error": "unknown_path"})
         if len(headers.get_all("Content-Type", [])) != 1 or headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected_json"})
         lengths = headers.get_all("Content-Length", [])
@@ -106,8 +178,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(408, {"error": "upload_timeout"})
         if len(data) != size:
             return self.reply(400, {"error": "incomplete_body"})
-        status, body = self.server.submit(data)
-        self.reply(status, body)
+        # Keep token counting on the same owner and within the same FIFO limits.
+        self.reply(*self.server.submit(CountRequest(data) if self.path == COUNT else data))
 
 
 BUSY = (503, {"error": "unavailable"})
@@ -127,7 +199,46 @@ class Server(ThreadingMixIn, HTTPServer):
         self.work = threading.Condition()
         self.stopping = False
         self.failed = False
+        self.properties = None
+        self.running = self.succeeded = self.errors = 0
+        self.seconds = 0.0
         super().__init__((HOST, port), Handler, bind_and_activate=False)
+
+    def describe(self, path):
+        # No model access here. The owner can be busy inside a CUDA call.
+        with self.work:
+            if self.stopping or self.properties is None:
+                return BUSY
+            if path == "/health":
+                return 200, {"status": "ok"}
+            if path == "/props":
+                return 200, self.properties
+            if path == "/v1/models":
+                return 200, {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": MODEL,
+                            "object": "model",
+                            "capabilities": ["decisions", "vision"],
+                            "modalities": self.properties["modalities"],
+                            "architecture": {
+                                "input_modalities": ["text", "image"],
+                                "output_modalities": ["text"],
+                            },
+                        }
+                    ],
+                }
+            metrics = (
+                ("running", "gauge", self.running),
+                ("waiting", "gauge", len(self.pending)),
+                ("completed_total", "counter", self.succeeded),
+                ("failed_total", "counter", self.errors),
+                ("duration_seconds_sum", "counter", self.seconds),
+                ("duration_seconds_count", "counter", self.succeeded + self.errors),
+            )
+        text = "".join(f"# TYPE torifuda_{k} {t}\ntorifuda_{k} {v}\n" for k, t, v in metrics)
+        return 200, text.encode("ascii")
 
     def server_bind(self):
         try:
@@ -204,6 +315,7 @@ class Server(ThreadingMixIn, HTTPServer):
             elif now >= deadline:
                 reply.set_result(TIMED_OUT)
             else:
+                self.running = 1
                 return data, reply, deadline
 
     def reject_pending(self):
@@ -226,8 +338,14 @@ class Server(ThreadingMixIn, HTTPServer):
                 if job is None:
                     continue
                 data, reply, deadline = job
+                started = perf_counter()
+                ok = False
                 try:
-                    response = 200, systemone(model, data)
+                    if isinstance(data, CountRequest):
+                        response = 200, systemone(model, data.body, count=True)
+                    else:
+                        response = 200, systemone(model, data)
+                    ok = True
                 except Invalid as exc:
                     response = 400, {"error": str(exc)}
                 except BaseException:
@@ -236,6 +354,11 @@ class Server(ThreadingMixIn, HTTPServer):
                     reply.set_result(TIMED_OUT if monotonic() >= deadline else failure)
                     raise
                 finally:
+                    with self.work:
+                        self.running = 0
+                        self.succeeded += int(ok)
+                        self.errors += int(not ok)
+                        self.seconds += perf_counter() - started
                     del data, job
                 reply.set_result(TIMED_OUT if monotonic() >= deadline else response)
                 del reply, response
@@ -250,6 +373,33 @@ class Server(ThreadingMixIn, HTTPServer):
                 self.failed = True
                 self.reject_pending()
 
+        try:
+            package_version = version("torifuda")
+        except PackageNotFoundError:
+            package_version = None
+        cache = getattr(model, "cache_status", {})
+        self.properties = {
+            "version": package_version,
+            "model": MODEL,
+            "aliases": list(ALIASES[1:]),
+            "format": getattr(model, "format", None),
+            "cpu_isa": getattr(model, "cpu_isa", None),
+            "expert_cache": {k: cache[k] for k in ("requested", "base", "short_limit") if k in cache},
+            "context_tokens": CONTEXT,
+            "max_questions": MAX_QUESTIONS,
+            "max_choices": MAX_CHOICES,
+            "max_score_levels": MAX_LEVELS,
+            "modalities": {"vision": True},
+            "max_images": 1,
+            "max_image_tokens": BUDGET,
+            "max_image_bytes": IMAGE_LIMIT,
+            "max_pixels": PIXELS,
+            "max_body_bytes": LINE_LIMIT,
+            "queue_capacity": WAITING,
+            "max_connections": CONNECTIONS,
+            "upload_seconds": IO_SECONDS,
+            "timeout_seconds": WAIT_SECONDS,
+        }
         # Linux checks reuse again at listen() after a same-port restart.
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server_activate()

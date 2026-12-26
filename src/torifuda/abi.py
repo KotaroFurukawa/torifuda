@@ -2,7 +2,7 @@
 
 import ctypes as ct
 
-API = 3
+API = 4
 I = ct.c_int
 P = ct.c_void_p
 
@@ -16,6 +16,7 @@ GPU = {
     "ple": (I, P) + (P,) * 9,
     "norm": (I, P, P, P, P),
     "mix": (I, P, P, P, P),
+    "mix_bf16": (I, P, P, P, P),
     "inject": (I, P, P, P, P),
     "route": (I, P, P, P, P),
     "merge": (I, P) + (P,) * 6,

@@ -100,6 +100,7 @@ def child(mode, port, cache):
                 return
             yield SimpleNamespace(
                 decide=predict,
+                count_tokens=lambda request: {"input_tokens": 99, "image_tokens": 0},
                 cpu_isa="mock",
                 format="bf16",
                 gpu={"capability": "8.9"},
@@ -139,6 +140,36 @@ def child(mode, port, cache):
 
 
 class LoopbackTests(unittest.TestCase):
+    def test_image_capabilities(self):
+        with self.running("stop"):
+            model = self.get("/v1/models")["data"][0]
+            self.assertIn("vision", model["capabilities"])
+            self.assertEqual(model["modalities"], {"vision": True})
+            self.assertEqual(self.get("/props")["modalities"], model["modalities"])
+            self.assertEqual(model["architecture"]["input_modalities"], ["text", "image"])
+            self.assertEqual(model["architecture"]["output_modalities"], ["text"])
+            self.proc.terminate()
+
+    def test_allowed_methods(self):
+        with self.running("stop"):
+            for path in (*http.READ_PATHS, http.DECIDE, http.COUNT, "/unknown"):
+                allowed = "GET" if path in http.READ_PATHS else "POST"
+                for method in ("GET", "POST", "DELETE", "HEAD"):
+                    if path != "/unknown" and method == allowed:
+                        continue
+                    with self.subTest(path=path, method=method), self.connect() as sock:
+                        host = f"localhost:{self.address[1]}"
+                        sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+                        with HTTPResponse(sock, method=method) as reply:
+                            reply.begin()
+                            self.assertEqual(reply.status, 404 if path == "/unknown" else 405)
+                            self.assertEqual(
+                                reply.getheader("Allow"), None if path == "/unknown" else allowed
+                            )
+                            reply.read()
+                        self.assertEqual(sock.recv(1), b"")
+            self.proc.terminate()
+
     def line(self, stream):
         self.assertTrue(select.select([stream], [], [], LIMIT)[0], "child timed out")
         return stream.readline().decode().strip()
@@ -231,6 +262,71 @@ class LoopbackTests(unittest.TestCase):
 
     def release(self):
         self.proc.stdin.write(b"+")
+
+    def get(self, path):
+        sock = self.connect()
+        sock.settimeout(3)
+        sock.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost:{self.address[1]}\r\n\r\n".encode())
+        with HTTPResponse(sock) as reply:
+            reply.begin()
+            self.assertEqual(reply.status, 200)
+            data = reply.read()
+            self.assertNotIn(b"private", data)
+            self.assertNotIn(os.getcwd().encode(), data)
+            self.assertEqual(reply.getheader("Cache-Control"), "no-store")
+            if path == "/metrics":
+                self.assertIn("text/plain", reply.getheader("Content-Type"))
+                return {
+                    k: float(v)
+                    for line in data.decode().splitlines()
+                    if not line.startswith("#")
+                    for k, v in [line.split()]
+                }
+            return json.loads(data)
+
+    def test_readiness_and_counts_during_inference(self):
+        with self.running("stop"):
+            current, waiting = self.hold()
+            self.assertEqual(self.get("/health"), {"status": "ok"})
+            self.assertEqual(self.get("/props")["context_tokens"], 4096)
+            model = self.get("/v1/models")["data"][0]
+            self.assertIn("decisions", model["capabilities"])
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_running"], 1)
+            self.assertEqual(metrics["torifuda_waiting"], 4)
+            self.release()
+            self.expect("done 0")
+            self.response(current, 200)
+            for i, sock in enumerate(waiting, 1):
+                self.expect(f"start {i}")
+                self.expect(f"done {i}")
+                self.response(sock, 200)
+            bad = self.post(b"{}")
+            self.expect("queued")
+            self.response(bad, 400, "invalid_request")
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_completed_total"], 5)
+            self.assertEqual(metrics["torifuda_failed_total"], 1)
+            self.assertEqual(metrics["torifuda_duration_seconds_count"], 6)
+            self.assertGreater(metrics["torifuda_duration_seconds_sum"], 0)
+            self.assertEqual(metrics["torifuda_running"], 0)
+            self.proc.terminate()
+
+    def test_count_does_not_decide(self):
+        with self.running("stop"):
+            sock = self.connect()
+            body = sample(files=[])
+            headers = (
+                f"POST {http.COUNT} HTTP/1.1\r\nHost: localhost:{self.address[1]}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+            )
+            sock.sendall(headers.encode() + body)
+            self.expect("queued")
+            with HTTPResponse(sock) as reply:
+                reply.begin()
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(json.loads(reply.read())["usage"], {"input_tokens": 99, "image_tokens": 0})
+            self.proc.terminate()
 
     def test_stop_during_import_skips_model_load(self):
         with self.running("importing"):

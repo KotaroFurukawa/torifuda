@@ -11,8 +11,24 @@ from torifuda.system import check_cpu, check_environment, check_gpu, libraries
 def main():
     check_environment()
     check_cpu()
-    check_gpu(load_torch())
+    torch = load_torch()
+    check_gpu(torch)
     gpu, host = load()
+    from torifuda.kernels import Kernels
+
+    kernels = Kernels(libraries=(gpu, host))
+    rng = torch.Generator(device="cuda").manual_seed(20261225)
+    for n in (1, 257, 4096):
+        shape = (n, 4, 2048)
+        up = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+        hn = torch.randn(shape, device="cuda", dtype=torch.float32, generator=rng)
+        expected = torch.empty((n, 2048), device="cuda", dtype=torch.float32)
+        actual = torch.empty_like(expected)
+        kernels("mix", n, up.float(), hn, expected)
+        kernels("mix_bf16", n, up, hn, actual)
+        if not torch.equal(actual, expected):
+            raise RuntimeError("BF16 mixer changed the output")
+        del up, hn, actual, expected
     routes = (ct.c_int * 8)(1, 3, 2, 7, 6, 0, 5, 4)
     cache = (ct.c_int * 256)(*([-1] * 256))
     order, plan, table = (ct.c_int * 256)(), (ct.c_int * 1024)(), (ct.c_int * 4096)()

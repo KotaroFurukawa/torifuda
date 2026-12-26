@@ -268,6 +268,12 @@ class _Classifier:
             with _on_stream(self.stream):
                 yield
 
+    def count_tokens(self, request):
+        """Validate and encode the same input as classify, without running a prefill."""
+        with self._execution():
+            encoded, _, dims = inputs.encode(self.schema, self.processor, request)
+            return {"input_tokens": len(encoded.input_ids), "image_tokens": sum(h * w for h, w in dims)}
+
     def classify(self, request):
         with self._execution():
             item = inputs.encode(self.schema, self.processor, request)
@@ -447,9 +453,11 @@ class _Classifier:
         self.k("norm", n, h, w[p + "hc_norm.weight"], hn)
         hb = hn.bfloat16()
         down = F.linear(hb, w[p + "input_mix_weight_down.weight"])
-        up = linear(F.silu(down * 0.25), w[p + "input_mix_weight_up.weight"])
+        # The projection already rounds to BF16. Widen inside the mixer to
+        # avoid a separate FP32 tensor of 4 * 2048 elements per token.
+        up = F.linear(F.silu(down * 0.25), w[p + "input_mix_weight_up.weight"])
         x = torch.empty((n, 2048), device="cuda", dtype=torch.float32)
-        self.k("mix", n, up, hn, x)
+        self.k("mix_bf16", n, up, hn, x)
         if final:
             return x
         return x, linear(hb, w[p + "block_inject_weight.weight"])

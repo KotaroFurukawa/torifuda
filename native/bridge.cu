@@ -237,6 +237,25 @@ extern "C" const char* clef_mix(int n, cudaStream_t s, const float* u, const flo
     return check(cudaGetLastError());
 }
 
+// Adapted from Strata q4_glue.cu hc_mix_kernel, pinned at 7db5058.
+// The projection already rounds to BF16. Promote only in the consumer.
+namespace {
+__global__ void mix_bf16(const __nv_bfloat16* u, const float* hn, float* x) {
+    const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0.0f;
+    for (int c = 0; c < 4; ++c) {
+        const size_t i = (static_cast<size_t>(t) * 4 + c) * 2048 + d;
+        sum += (1.0f / (1.0f + expf(-__bfloat162float(u[i])))) * hn[i];
+    }
+    x[static_cast<size_t>(t) * 2048 + d] = sum / 4.0f;
+}
+}
+extern "C" const char* clef_mix_bf16(int n, cudaStream_t s, const __nv_bfloat16* u,
+                                     const float* hn, float* x) {
+    mix_bf16<<<dim3(8, n), 256, 0, s>>>(u, hn, x);
+    return check(cudaGetLastError());
+}
+
 extern "C" const char* clef_inject(int n, cudaStream_t s, float* h, const float* y, const float* raw) {
     gpu::hc_inject(h, y, raw, n, 4, 2048, s);
     return check(cudaGetLastError());

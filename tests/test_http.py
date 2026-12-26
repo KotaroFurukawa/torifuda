@@ -1,6 +1,7 @@
 """Exercise request framing without opening network sockets."""
 
 import errno
+import gc
 import io
 import json
 import signal
@@ -93,7 +94,7 @@ class HTTPTests(unittest.TestCase):
 
         for stage in ("import", "load", "warm", "listen"):
             closed = []
-            model = Mock()
+            model = Mock(cache_status={})
             if stage == "warm":
                 model.files.warm.side_effect = warm
             if stage == "listen":
@@ -181,6 +182,49 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(answers["01-level"]["legend"]["2"], "Emergency")
             self.assertEqual(reply["usage"], {"input_tokens": 193, "output_tokens": 0})
 
+    def test_files_and_count(self):
+        usage = {"input_tokens": 99, "image_tokens": 64}
+        model = Mock(decide=Mock(side_effect=decide), count_tokens=Mock(return_value=usage))
+        uri = "data:image/png;base64,AQ=="
+        for arg in ("images", "files"):
+            request = sample(**{arg: [uri]}, model="jev-latest")
+            counted = http.systemone(model, request, count=True)
+            self.assertEqual(counted, {"model": "jev-latest", "usage": usage})
+            answer = http.systemone(model, request)
+            self.assertEqual(answer["usage"]["input_tokens"], counted["usage"]["input_tokens"])
+            self.assertEqual(model.count_tokens.call_args, model.decide.call_args)
+            canonical = model.decide.call_args.args[0]
+            self.assertEqual(canonical["images"], [uri])
+            self.assertNotIn("files", canonical)
+        for args in ({"images": [], "files": []}, {"files": [uri, uri]}, {"files": uri}):
+            for count in (True, False):
+                with self.assertRaisesRegex(Invalid, "invalid_images"):
+                    http.systemone(model, sample(**args), count=count)
+        self.assertEqual(model.decide.call_count, 2)
+        self.assertEqual(model.count_tokens.call_count, 2)
+
+    def test_operations_boundaries(self):
+        for path in http.READ_PATHS:
+            self.assertEqual(self.send(path=path)[0], 405)
+            for extra, status in [
+                ("Origin: null", 403),
+                ("Host: localhost:8000", 403),
+                ("Content-Encoding: gzip", 400),
+                ("Transfer-Encoding: chunked", 400),
+                ("Content-Length: 0", 400),
+            ]:
+                self.assertEqual(self.send(b"", path=path, method="GET", extra=extra + "\r\n")[0], status)
+            self.assertEqual(self.send(path=path, method="GET")[0], 400)
+            self.assertEqual(self.send(b"", path=path, method="GET"), http.BUSY)
+        self.assertEqual(self.send(b"", path="/health?private", method="GET")[0], 404)
+        self.assertEqual(self.send(b"", path=http.COUNT, method="GET")[0], 405)
+        self.assertEqual(self.send(path=http.COUNT, extra="Origin: null\r\n")[0], 403)
+        with patch.object(http, "LINE_LIMIT", 1):
+            self.assertEqual(self.send(path=http.COUNT)[0], 413)
+        self.server.properties = {}
+        self.server.stopping = True
+        self.assertEqual(self.send(b"", path="/health", method="GET"), http.BUSY)
+
     def test_http(self):
         with patch.object(self.server, "submit", return_value=(200, {"ok": True})) as submit:
             self.assertEqual(self.send(sample()), (200, {"ok": True}))
@@ -198,6 +242,63 @@ class HTTPTests(unittest.TestCase):
             with patch.object(http, "LINE_LIMIT", 1):
                 self.assertEqual(self.send()[0], 413)
             submit.assert_called_once_with(sample())
+
+    def test_upload_timer_lifetime(self):
+        references = []
+
+        class ObservedTimer(threading.Timer):
+            def start(self):
+                references.extend((weakref.ref(self), weakref.ref(self.function.__self__)))
+                super().start()
+
+        class Late(io.BytesIO):
+            def read(self, size):
+                raise TimeoutError
+
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        with (
+            patch.object(threading, "Timer", ObservedTimer),
+            patch.object(self.server, "submit", return_value=(200, {})),
+        ):
+            for status, options in [
+                (200, {}),
+                (404, {"path": "/missing"}),
+                (400, {"stream": lambda data: io.BytesIO(data[:-1])}),
+                (408, {"stream": Late}),
+            ]:
+                with self.subTest(status=status):
+                    references.clear()
+                    self.assertEqual(self.send(**options)[0], status)
+                    self.assertEqual(len(references), 2)
+                    self.assertTrue(all(ref() is None for ref in references))
+
+    def test_upload_cleanup_on_exception(self):
+        handler = object.__new__(http.Handler)
+        calls = []
+
+        class Timer:
+            def __init__(self, delay, callback):
+                pass
+
+            def start(self):
+                calls.append("start")
+
+            def cancel(self):
+                calls.append("cancel")
+
+            def join(self):
+                calls.append("join")
+
+        with (
+            patch.object(threading, "Timer", Timer),
+            patch.object(http.BaseHTTPRequestHandler, "handle", side_effect=BrokenPipeError),
+            self.assertRaises(BrokenPipeError),
+        ):
+            handler.handle()
+        self.assertEqual(calls, ["start", "cancel", "join"])
+        self.assertIsNone(handler.upload)
 
     def test_body_timeout_and_early_eof(self):
         self.assertEqual((http.IO_SECONDS, http.Handler.timeout), (10, 10))

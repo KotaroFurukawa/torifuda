@@ -507,6 +507,23 @@ class LifecycleTests(unittest.TestCase):
             with self.session() as retry:
                 self.assertTrue(retry.decide({})["ok"])
 
+    def test_count_tokens_only_encodes(self):
+        from torifuda.protocol import Invalid
+
+        request = {"state": "example"}
+        with self.session() as model:
+            with patch.object(self.runtime.inputs, "encode") as encode:
+                encode.return_value = (SimpleNamespace(input_ids=range(42)), [], [(3, 4)])
+                self.assertEqual(model.count_tokens(request), {"input_tokens": 42, "image_tokens": 12})
+                encode.assert_called_once_with(model.schema, model.processor, request)
+                encode.side_effect = Invalid("too_many_tokens")
+                with self.assertRaisesRegex(ValueError, "too_many_tokens"):
+                    model.count_tokens(request)
+            self.assertNotIn("infer", self.events)
+            self.assertEqual(model.decide({}), {"ok": True})
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            model.count_tokens(request)
+
     def test_owner_and_normal_exit(self):
         with self.session() as model:
             with self.assertRaises(self.runtime.SetupError), self.session():

@@ -129,7 +129,9 @@ class ModelTests(unittest.TestCase):
         slots = 16 if ARGS.format == "q4" else 5
 
         def measure(request, mode="normal"):
+            counted = model.count_tokens(request)
             response, raw = model.classify(request)
+            self.assertEqual(counted, {k: response["usage"][k] for k in ("input_tokens", "image_tokens")})
             torch.cuda.synchronize()
             e = model.experts
             if mode != "normal" or response["usage"]["input_tokens"] > 768:
@@ -175,14 +177,34 @@ class ModelTests(unittest.TestCase):
             return dict(self.text, state="0" * (n - len(empty.input_ids)))
 
         saved = {}
+        stage = model.experts.stage
+        workers = set()
+
+        def record_stage(*args):
+            workers.add(args[-1])
+            return stage(*args)
+
         for n in (767, 768, 769, 4095, 4096, 768, 4096):
-            pair = measure(sized(n))
+            workers.clear()
+            with patch.object(model.experts, "stage", record_stage):
+                pair = measure(sized(n))
+            expected = 4 if ARGS.format == "q4" or n <= 768 else 6
+            self.assertEqual(workers, {expected})
             self.assertEqual(pair[0]["usage"]["input_tokens"], n)
             if n in saved:
                 self.assertEqual(pair, saved[n])
             saved[n] = pair
-        with self.assertRaisesRegex(Invalid, "too_many_tokens"):
-            model.decide(sized(4097))
+        # The tokenizer emits one token per zero. Check the same boundary
+        # with image tokens included in the input budget.
+        image = dict(self.color, images=[image_url(ROOT / "examples/red.png")], state="")
+        base = model.count_tokens(image)["input_tokens"]
+        full = dict(image, state="0" * (4096 - base))
+        usage = measure(full)[0]["usage"]
+        self.assertEqual((usage["input_tokens"], usage["image_tokens"]), (4096, 64))
+        for over in (sized(4097), dict(full, state=full["state"] + "0")):
+            for operation in (model.count_tokens, model.decide):
+                with self.assertRaisesRegex(Invalid, "too_many_tokens"):
+                    operation(over)
         self.assertEqual(measure(self.text), original)
         if ARGS.require_extra:
             self.assertIsNotNone(model.experts.recent, "short-input cache did not return")
