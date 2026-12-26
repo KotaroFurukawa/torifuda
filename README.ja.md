@@ -4,11 +4,15 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 [English](README.md) · 日本語
 
-**v0.3.0（Pre-release）** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
+**[v0.3.0 からの変更点](CHANGELOG.ja.md)**　混合処理に BF16 入力用の関数を追加し、内部ネイティブ API を 4 に更新しました。API 3 のビルドは再利用できません。判定プロセスを終了し、このソースから両ライブラリを再構築してから起動してください。重みの再変換は不要です。
+
+単独判定の Q4 では、長文でも Expert の重み準備に 4 スレッドを使います。BF16 は従来どおり、768 token 以下で 4、それを超えると 6 です。これは重み準備の設定で、プロセス全体のスレッド数の上限ではありません。OpenMP の待機設定は変更しません。
+
+**v0.4.0（Pre-release）** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
 
 すでに揃った入力には [CLI・Python の複数入力](#複数の入力をまとめて判定する)を使えます。RTX 3060 12 GiB では標準 Q4 で 4 件から試し、最初の応答を急ぐ場合は単独で判定します。HTTP は 1 要求 1 入力で、複数の設問を指定できます。
 
-計算能力 8.9 を試験対象に加えました。RTX 4090 1 枚で既存の `86-real` ビルドと独立 Q4 を使い、開発版 `3546455` で `large-base` の逐次処理と `large-recent` の短文 76 枠での転送共有、長文後の共有復帰を確認しました。増設時の延べ 80 判定・丸め前の 190 確率が同じ GPU の標準単独と一致しました。4090 での新規ビルド・変換・BF16 と他の 8.9 機は未確認です。4090 の性能や異なる GPU 間の判定一致は保証しません。
+計算能力 8.9 は試験対応です。RTX 4090 1 枚で既存の `86-real` ビルドと独立 Q4 を使い、開発版 `3546455` で `large-base` の逐次処理と `large-recent` の短文 76 枠での転送共有、長文後の共有復帰を確認しました。増設時の延べ 80 判定・丸め前の 190 確率が同じ GPU の標準単独と一致しました。4090 での新規ビルド・変換・BF16 と他の 8.9 機は未確認です。4090 の性能や異なる GPU 間の判定一致は保証しません。
 
 ## 原本を入手する前に
 
@@ -34,12 +38,12 @@ nvidia-smi --query-gpu=index,name,compute_cap,memory.free --format=csv
 
 Ubuntu 22.04 の標準 CMake は 3.22 系です。3.24 以上の `cmake` を `PATH` で優先し、Python 3.12 がなければ `uv python install 3.12` で別に用意してください。OS の Python を変更する必要はありません。試験環境は Ubuntu 24.04 系、独自ビルドの Linux 7.4.0-rc2、glibc 2.39 でした。Ubuntu 22.04 で一連の手順を実測していません。
 
-## v0.2.0 からの移行
+## v0.3.0 または v0.2.0 からの移行
 
 重みと手元の変更を保管してください。モデルの固定版と変換形式は同じです。
 既存の BF16 原本も独立 Q4 も再変換せず使えます。Q4 だけでも起動できます。
 
-1. 旧プロセスを停止し、GPU の解放を確認します。別の場所に 0.3.0 の[ソースを準備](#ソースの準備)し、
+1. 旧プロセスを停止し、GPU の解放を確認します。別の場所に 0.4.0 の[ソースを準備](#ソースの準備)し、
    [構築手順](#torifuda-を構築する)に従って `uv sync --locked`、`doctor`、取得方法に合う
    `build`、`doctor --runtime-only` を実行します。
 2. 既存のディレクトリを `CLEF2_SRC` または `CLEF2_Q4` に指定します。`joint_schema_model.py` を
@@ -53,7 +57,7 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_Q4" --format q4 --tru
 3. 検証済みファイルが BF16 なら 50 個、Q4 なら 59 個で、`"trust_model_code": true` であることを
    確認し、従来の `decide`、Python または [HTTP](HTTP.ja.md) の手順で起動し直します。
    既定は BF16、CPU 自動選択、標準キャッシュのままです。Q4 は明示して使います。
-4. 標準エラーに 1 回出る `ready` に `gpu` と `expert_cache` が加わります。追加項目を受け取れる
+4. 標準エラーに 1 回出る `ready` には `gpu` と `expert_cache` が含まれます。追加項目を受け取れる
    ようにし、標準出力と標準エラーを並行して読み続けてください。判定後の実効状態は Python で
    分類器を閉じる前に `model.cache_status` で確認できます。
 
@@ -63,7 +67,7 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_Q4" --format q4 --tru
 明示起動する [127.0.0.1 限定の HTTP サーバー](HTTP.ja.md)、選択式 Q4 を追加しました。
 CPU は自動選択が既定です。複数問は設問順でも結果が変わり得るため、実際の組合せで閾値を確認してください。
 
-1. 旧プロセスを停止します。原本と手元の変更を保管し、下の手順で別の場所に 0.3.0 を用意します。
+1. 旧プロセスを停止します。原本と手元の変更を保管し、下の手順で別の場所に 0.4.0 を用意します。
 2. `uv sync --locked` と `doctor` を実行し、取得方法に合わせてネイティブライブラリを再構築します。
    初版の `build/native.json` と共有ライブラリは引き継げません。
 3. `doctor --runtime-only` を確認し、信頼する同じ原本に対して下記の `verify` を再実行します。
@@ -80,11 +84,13 @@ Q4 で 2 時間行いました。Q4 の匿名メモリ使用量は最初と最�
 BF16（`ad0fc28`）と固定した Cloudflare の参照コードでは 5 問、BF16 と Q4（`2eff211`）では
 7 問の回答が異なりました。クライアントで通信できても判定値の一致は保証できません。
 
+HTTP での[運用 API とトークン数確認](HTTP.ja.md#運用-api)の例も参照してください。
+
 [HTTP ガイド](HTTP.ja.md#直接接続を確認した範囲)には、BF16 と独立 Q4 に直接接続した systemone-client 0.1.0 と typesafe-sdk 0.7.6 の同期・非同期、jev-systemone 0.1.1 の例があります。画像は TypeSafe の JSON 送信で確認しました。停止して同じポートを使うには[運転と停止](HTTP.ja.md#運転と停止)を参照してください。
 
 ## ソースの準備
 
-次のどちらかを選びます。Torifuda 0.3.0 と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
+次のどちらかを選びます。Torifuda 0.4.0 と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
 
 ### `torifuda.tar` を使う場合
 
@@ -95,10 +101,10 @@ BF16（`ad0fc28`）と固定した Cloudflare の参照コードでは 5 問、B
   set -euo pipefail
   printf '%s  torifuda.tar\n' "${TORIFUDA_SHA256:?}" | sha256sum -c -
   test "$(git get-tar-commit-id < torifuda.tar)" = "${TORIFUDA_COMMIT:?}"
-  test ! -e torifuda-0.3.0 && test ! -L torifuda-0.3.0 || exit 1
+  test ! -e torifuda-0.4.0 && test ! -L torifuda-0.4.0 || exit 1
   mkdir Strata
   tar -xkf torifuda.tar
-  pin=$(cat torifuda-0.3.0/STRATA_REVISION)
+  pin=$(cat torifuda-0.4.0/STRATA_REVISION)
   test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
   git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
   git -C Strata checkout --detach "$pin"
@@ -111,7 +117,7 @@ BF16（`ad0fc28`）と固定した Cloudflare の参照コードでは 5 問、B
 )
 ```
 
-`Torifuda + Strata OK` が出たら `cd ./torifuda-0.3.0` で **`torifuda-0.3.0/`** に移動し、[構築](#torifuda-を構築する)へ進みます。
+`Torifuda + Strata OK` が出たら `cd ./torifuda-0.4.0` で **`torifuda-0.4.0/`** に移動し、[構築](#torifuda-を構築する)へ進みます。
 
 ### Git から取得する場合
 
@@ -214,7 +220,7 @@ uv run --frozen --offline torifuda decide --cpu-isa avx2 --source "$CLEF2_SRC" -
 (
   set -euo pipefail
   uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
-  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.3.0/STRATA_REVISION)
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.4.0/STRATA_REVISION)
 )
 ```
 

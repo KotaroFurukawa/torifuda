@@ -1,12 +1,12 @@
 # ローカル SystemOne API
 
-**Torifuda v0.3.0（Pre-release）** は 127.0.0.1 だけで待ち受けます。既定は BF16 と CPU 自動選択です。
+**Torifuda v0.4.0（Pre-release）** は 127.0.0.1 だけで待ち受けます。既定は BF16 と CPU 自動選択です。
 検証済み Q4 では下の起動例の `--source "$CLEF2_SRC"` を `--format q4 --source "$CLEF2_Q4"` に替えます。
 CPU を指定するには起動時に `--cpu-isa avx2` または `--cpu-isa avx512` を加えます。Q4 の [Expert キャッシュ](README.ja.md#起動時の-expert-キャッシュ選択)は起動時の `--expert-cache` で選びます。変更には再起動が必要です。HTTP の要求ごとには指定できません。
 
 [構築と検証](README.ja.md)を済ませ、専用 GPU で 1 プロセスだけ起動します。
 
-v0.2.0 からは[移行手順](README.ja.md#v020-からの移行)に従って再構築・再検証し、同じ重みを使えます。HTTP の応答形式は変わりません。1 要求につき 1 入力、最大 64 問です。複数入力には CLI または Python を使います。
+v0.3.0 または v0.2.0 からは[移行手順](README.ja.md#v030-または-v020-からの移行)に従って再構築・再検証し、同じ重みを使えます。判定の応答形式は変わりません。1 要求につき 1 入力、最大 64 問です。複数入力には CLI または Python を使います。
 
 ```bash
 uv run --frozen --offline torifuda serve --source "$CLEF2_SRC" --port 8000
@@ -38,6 +38,31 @@ PY
 {"model":"Cloudflare/clef-2","answers":{"color":{"type":"choice","choice":"red","confidence":0.998,"probabilities":{"red":0.998,"blue":0.002}}},"usage":{"input_tokens":193,"output_tokens":0}}
 ```
 
+## 運用 API
+
+v0.4.0 で以下の機能を追加しました。要求ごとにアップロード用タイマーへの参照も解放します。すべて 127.0.0.1 限定で、通常の判定と同じ Host・Origin 制限があります。モデルの準備と予熱が終わるまで待ち受けません。起動時は標準エラーの `ready` を確認してください。
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:8000/health
+curl --noproxy '*' -fsS -H 'Content-Type: application/json' \
+  --data-binary @color.json http://127.0.0.1:8000/v1/systemone/count_tokens
+```
+
+| 本文なしの GET | 取得できる内容 |
+|---|---|
+| `/health` | 受付可能なときに 200 と `{"status":"ok"}`。実行中や待ち行列が満杯でも応答できます。空き枠や GPU の健全性は保証しません。 |
+| `/v1/models` | 固定モデル 1 件の ID と `decisions`・`vision`。一覧と `/props` は `modalities.vision=true` を返します。一覧の `architecture` は文章・画像入力、文章出力です。チャット生成や切り替えはありません。 |
+| `/props` | パッケージ版（取得できないときは null）、精度、CPU 命令セット、起動時のキャッシュ設定、入力・接続・期限の上限。 |
+| `/metrics` | Prometheus テキスト形式。本文、パス、利用者別の情報を記録しません。 |
+
+既知の経路でメソッドが違う場合は 405 と `Allow`（上記は `GET`、判定とトークン確認は `POST`）を返します。未知の経路は 404 です。
+
+GET は判定の順番を待ちません。接続枠は共通です。停止中や接続上限では 503 または切断になり得ます。集計の単位は 1 プロセスです。`torifuda_running` と `torifuda_waiting` は実行中と待機中の件数。`torifuda_completed_total` と `torifuda_failed_total` は処理を開始した判定・トークン確認の成功と失敗、`torifuda_duration_seconds_sum` と `torifuda_duration_seconds_count` は処理時間の合計秒と件数です。待ち時間、開始前の拒否、応答の送信成否は含みません。開始後に切断や 504 があっても、完了時に処理結果を数えます。
+
+`POST /v1/systemone/count_tokens` は判定と同じ JSON、待ち行列、期限、符号化、画像処理を使い、推論を省きます。`model` と `usage` を返し、`input_tokens` は総数、`image_tokens` は内数です。どちらの POST も画像込みで 4,096 トークンまで受け付け、超過時は 400 `too_many_tokens`。次の判定枠の予約や入力の再利用はありません。
+
+両 POST で `images` の別名に `files` を使えます。両方の指定は空配列でも 400 `invalid_images`。PNG または JPEG のデータ URL を最大 1 件に限ります。音声、multipart、HTTP 一括処理は対象外です。
+
 ## 互換範囲
 
 `POST /v1/systemone` に Content-Length 付きの UTF-8 JSON を送ります。
@@ -49,7 +74,7 @@ PY
 | state, questions | 文字列・オブジェクト・配列のいずれかと、名前付き設問 1〜64 問。choice は文字列候補 2〜128 個です。[joint.json](joint.json) を送れます。画像を含む合計は 4,096 トークン以内です。 |
 | images | 省略、空配列、PNG/JPEG データ URL 1 個の配列。パス、外部 URL、動画は開きません。 |
 | answers | 設問 ID ごとに返します。`choice` では丸め前確率が最大の選択肢を返します。confidence はその確率で、各候補の確率とともに小数 4 桁に丸めます。エントロピーは使いません。 |
-| usage | 画像分を 1 回数えた総入力と出力 0。画像の内数は CLI と Python で取得できます。HTTP には時間や丸め前の値を含めません。 |
+| usage | 画像分を 1 回数えた総入力と出力 0。画像の内数は CLI、Python と HTTP のトークン確認で取得できます。HTTP には時間や丸め前の値を含めません。 |
 
 例として `{}` なら HTTP 400 と `{"error":"invalid_request"}` を返します。CLI の追跡用 `id` や
 `raw` の指定も拒否します。経路違いは 404、形式違いは 415、本文の 16 MiB 超過は 413 です。
@@ -146,12 +171,19 @@ console.log(reply.answers.team.choice, reply.usage.input_tokens);
 | SDK | 既定のまま使える範囲 | 追加設定と制限 |
 |---|---|---|
 | systemone-client 0.1.0 同期・非同期 | モデル省略で文章と複数問。待ち時間は HTTP 操作ごとに 30 秒 | `images` 引数はなく、11 段階 score は送信前に拒否。自動再送なし |
-| typesafe-sdk 0.7.6 同期・非同期 | `jev-latest`、短文、11 段階 score。段階 ID は復号時に整数。HTTP 操作ごとに 10 秒 | PNG・JPEG は `extra_body` で送信。`compression=False` を推奨。非圧縮の `assets` は multipart で 415 |
+| typesafe-sdk 0.7.6 同期・非同期 | `jev-latest`、短文、11 段階 score。段階 ID は復号時に整数。HTTP 操作ごとに 10 秒 | PNG・JPEG は `extra_body` の `images` で送信。文章・画像とも `compression=False` を指定。非圧縮の `assets` は multipart で 415 |
 | jev-systemone 0.1.1 | `jev-latest`、文章と複数問。`fetch` ごとに 10 秒 | 11 段階 score は送信前に拒否。`systemOne` に `images` を渡しても送信されず、文章だけで 200 になるため画像には使えません |
 
 TypeSafe は zstd が使えると既定で 1,024 バイト以上の本文を圧縮し、長文や画像が 400 になります。構造化した指示や null の候補説明も 400 です。TypeSafe と JavaScript は対象エラーで最大 2 回再送します。TypeSafe は再送判断に 30 秒の経過時間も使います。模擬試験では時間切れ後に同じ判定が 2 回走りました。重複を避けるには上の例のように再送を無効にしてください。
 
 `joint.json` は 1 入力に対する 2 問です。別々の入力は 1 件ずつ送ります。配列型の `state` でも応答は 1 件です。返品例の BF16 では CLI の `raw.intent.return` が `0.9961891770362854`、`model.decide()` と HTTP の `answers.intent.probabilities.return` が `0.9962` です。HTTP に送る前に CLI 用の `id` を外してください。
+
+### Go 接続確認
+
+Go 1.27.5 とローカルの模擬分類器で、両 SDK の構造化した `state`、choice・score・noul の混在、候補キー、確率、画像 1 枚の送信と復号を確認しました。接続先は `http://127.0.0.1:8000` とし、環境変数から外部 URL や実際の API キーを引き継がないでください。
+
+- [go-llama.cpp/systemone](https://pkg.go.dev/github.com/zchee/go-llama.cpp/systemone)（`8ce4d215ea63`）は `Evaluate` に `llama.WithNoRetry()` を指定。`Files` と `Images` の同時指定は送信前に失敗します。画像 2 枚と未対応のモデルはサーバーで 400 になりました。
+- [sysone](https://pkg.go.dev/github.com/tsai-danny/sysone)（`8443d7c32e21`）は `WithJSONState` と、画像付きの `WithImages(...).WithTextState(...)` を確認。`Health`、`Models`、`Props` も呼び出せます。SDK が復号しない独自項目は GET で直接確認してください。
 
 ## 運転と停止
 
@@ -164,7 +196,7 @@ Torch を読み込む前にループバックのポートを確保し、モデ�
 その行にあるポートを使います。同じスレッドで 1 個のモデルを開き、1 件ずつ判定し、閉じます。
 
 `ready` は 1 回だけ出力し、`gpu` と `expert_cache` は起動時点の状態を示します。
-増設指定時もキャッシュ変更の追加通知は廃止しました。HTTP の応答に状態は含まれません。
+増設指定時もキャッシュ変更の追加通知は廃止しました。判定の応答にはキャッシュ状態を含めません。
 判定後の状態を調べるには Python で分類器を実行し、開いている間に `model.cache_status` を
 参照してください。エラーを受け取れるように、終了までサーバーの標準エラーを読み取ってください。
 

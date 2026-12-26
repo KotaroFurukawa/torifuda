@@ -4,11 +4,15 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 English · [日本語](README.ja.md)
 
-**v0.3.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
+**[Changes since v0.3.0](CHANGELOG.md)**  The mixer now accepts BF16 input through a new function in native API 4. Stop the classifier, rebuild both libraries from this source and restart. Builds from API 3 are incompatible. You can reuse your existing model files.
+
+Single-input Q4 inference uses four threads to stage expert weights at all input lengths. BF16 keeps four threads up to 768 tokens and six for longer inputs. Other work can use additional threads. Torifuda leaves the OpenMP waiting policy unchanged.
+
+**v0.4.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
 For inputs you already have, try [CLI or Python batches](#classify-several-inputs-together). On the RTX 3060 12 GiB, start with standard Q4 and four inputs. Use a single decision when the first reply matters most. HTTP accepts one input with one or more questions per request.
 
-Torifuda now accepts compute capability 8.9 experimentally. On one RTX 4090 with an existing `86-real` build and standalone Q4, development revision `3546455` ran `large-base` sequentially and shared transfers with 76 short slots in `large-recent`, including after a long input. All 80 decisions and 190 unrounded probabilities matched single decisions with the standard cache on that card. Fresh builds, conversion and BF16 on the 4090 remain untested, as do other 8.9 devices. These tests do not establish 4090 performance or identical answers across GPUs.
+Torifuda accepts compute capability 8.9 experimentally. On one RTX 4090 with an existing `86-real` build and standalone Q4, development revision `3546455` ran `large-base` sequentially and shared transfers with 76 short slots in `large-recent`, including after a long input. All 80 decisions and 190 unrounded probabilities matched single decisions with the standard cache on that card. Fresh builds, conversion and BF16 on the 4090 remain untested, as do other 8.9 devices. These tests do not establish 4090 performance or identical answers across GPUs.
 
 ## Before downloading weights
 
@@ -34,13 +38,13 @@ nvidia-smi --query-gpu=index,name,compute_cap,memory.free --format=csv
 
 Ubuntu 22.04 ships CMake 3.22.x. Put CMake 3.24 or later first on `PATH`. If Python 3.12 is missing, use `uv python install 3.12` and leave the system Python in place. The test host ran Ubuntu 24.04 with a custom Linux 7.4.0-rc2 kernel and glibc 2.39. We have not run the full procedure on Ubuntu 22.04.
 
-## Upgrade from v0.2.0
+## Upgrade from v0.3.0 or v0.2.0
 
 Keep your weights and local edits. The model revision and pack format are unchanged.
 You can reuse either the original BF16 directory or the standalone Q4 pack without converting it again.
 
 1. Stop the old process and check that it released the GPU. Prepare [the source](#get-the-source)
-   for 0.3.0 in a new directory. Follow [the build steps](#build-torifuda) for your source layout,
+   for 0.4.0 in a new directory. Follow [the build steps](#build-torifuda) for your source layout,
    including `uv sync --locked`, `doctor`, `build` and `doctor --runtime-only`.
 2. Set `CLEF2_SRC` or `CLEF2_Q4` to the existing directory. Review `joint_schema_model.py`.
    If you trust it, run just the verification line for each format you use.
@@ -53,7 +57,7 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_Q4" --format q4 --tru
 3. Check for 50 verified files for BF16 or 59 for Q4 and `"trust_model_code": true`.
    Restart with your usual `decide`, Python or [HTTP](HTTP.md) command.
    BF16, automatic CPU selection and the standard cache are still the defaults. Request Q4 explicitly.
-4. Allow the new `gpu` and `expert_cache` fields in the one-time `ready` message on stderr.
+4. Allow the `gpu` and `expert_cache` fields in the one-time `ready` message on stderr.
    Keep draining both output streams. For the effective cache after a call, read
    `model.cache_status` in Python before closing the classifier.
 
@@ -64,7 +68,7 @@ joint questions, `score`, `noul`, an explicitly started [HTTP server on 127.0.0.
 and Q4 weights. CPU selection defaults to automatic. Check thresholds on real combinations
 of questions because even their order can change an answer.
 
-1. Stop the old process. Keep your weights and local changes. Get 0.3.0 in a separate directory as shown below.
+1. Stop the old process. Keep your weights and local changes. Get 0.4.0 in a separate directory as shown below.
 2. Run `uv sync --locked` and `doctor`, then rebuild the native libraries for your source layout.
    The original `build/native.json` and shared libraries are incompatible.
 3. Check `doctor --runtime-only` and repeat the `verify` step below on the same trusted files.
@@ -82,11 +86,13 @@ In a separate comparison with joint questions on 88 appliance cases, BF16 (`ad0f
 differed from the pinned Cloudflare reference on 5 of 1,590 answers and from Q4 (`2eff211`)
 on 7. Client compatibility does not guarantee identical predictions.
 
+See [local monitoring and token counting](HTTP.md#local-operations) for HTTP examples.
+
 See the [HTTP guide](HTTP.md#direct-connection-tests) for direct BF16 and standalone Q4 tests with systemone-client 0.1.0 and typesafe-sdk 0.7.6 (sync and async) and jev-systemone 0.1.1. Use TypeSafe with JSON for images. See [Lifecycle](HTTP.md#lifecycle) to stop and restart on the same port.
 
 ## Get the source
 
-Choose one route. If you already have Torifuda 0.3.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
+Choose one route. If you already have Torifuda 0.4.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
 
 ### From `torifuda.tar`
 
@@ -97,10 +103,10 @@ Start in an empty directory with only the distributor’s `torifuda.tar`. In Bas
   set -euo pipefail
   printf '%s  torifuda.tar\n' "${TORIFUDA_SHA256:?}" | sha256sum -c -
   test "$(git get-tar-commit-id < torifuda.tar)" = "${TORIFUDA_COMMIT:?}"
-  test ! -e torifuda-0.3.0 && test ! -L torifuda-0.3.0 || exit 1
+  test ! -e torifuda-0.4.0 && test ! -L torifuda-0.4.0 || exit 1
   mkdir Strata
   tar -xkf torifuda.tar
-  pin=$(cat torifuda-0.3.0/STRATA_REVISION)
+  pin=$(cat torifuda-0.4.0/STRATA_REVISION)
   test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
   git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
   git -C Strata checkout --detach "$pin"
@@ -113,7 +119,7 @@ Start in an empty directory with only the distributor’s `torifuda.tar`. In Bas
 )
 ```
 
-After `Torifuda + Strata OK`, run `cd ./torifuda-0.3.0` to enter **`torifuda-0.3.0/`** and continue to [Build Torifuda](#build-torifuda).
+After `Torifuda + Strata OK`, run `cd ./torifuda-0.4.0` to enter **`torifuda-0.4.0/`** and continue to [Build Torifuda](#build-torifuda).
 
 ### From Git
 
@@ -216,7 +222,7 @@ Run this in a synced Torifuda clone with a new output path. The helper packages 
 (
   set -euo pipefail
   uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
-  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.3.0/STRATA_REVISION)
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.4.0/STRATA_REVISION)
 )
 ```
 

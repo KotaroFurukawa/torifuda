@@ -1,12 +1,12 @@
 # Local SystemOne API
 
-**Torifuda v0.3.0 (Pre-release)** listens only on 127.0.0.1. It defaults to BF16 and automatic CPU selection.
+**Torifuda v0.4.0 (Pre-release)** listens only on 127.0.0.1. It defaults to BF16 and automatic CPU selection.
 For a verified Q4 pack replace `--source "$CLEF2_SRC"` below with `--format q4 --source "$CLEF2_Q4"`.
 To choose a CPU path add `--cpu-isa avx2` or `--cpu-isa avx512` at startup. For Q4, choose an [expert cache](README.md#expert-cache-at-startup) at startup with `--expert-cache`. Restart to change these settings. HTTP requests cannot override them.
 
 After the [build and verification](README.md), start one process on a dedicated GPU.
 
-v0.2.0 users can [reuse verified weights](README.md#upgrade-from-v020) after rebuilding and repeating verification. The HTTP response format is unchanged. Send one input per request, with up to 64 questions. Use the CLI or Python for batches.
+v0.3.0 and v0.2.0 users can [reuse verified weights](README.md#upgrade-from-v030-or-v020) after rebuilding and repeating verification. The decision response format is unchanged. Send one input per request, with up to 64 questions. Use the CLI or Python for batches.
 
 ```bash
 uv run --frozen --offline torifuda serve --source "$CLEF2_SRC" --port 8000
@@ -49,12 +49,37 @@ of [Cloudflare](https://huggingface.co/Cloudflare/clef-2/blob/0fe0dd34811ce74027
 | state, questions | String, object or array and 1–64 named questions. Each choice has 2–128 string criteria. Try [joint.json](joint.json). The full request including the image must fit in 4,096 tokens. |
 | images | Omit, send an empty array or send one PNG/JPEG data URL in an array. No paths, remote URLs or video. |
 | answers | Keyed by question ID. For `choice`, the ID with the highest unrounded probability wins. Confidence is that probability, with both confidence and distribution rounded to four decimals. No entropy calculation. |
-| usage | Total input including image tokens counted once, zero output tokens. CLI and Python also break out image tokens. No timings or raw probabilities over HTTP. |
+| usage | Total input including image tokens counted once, zero output tokens. CLI and Python also break out image tokens. Token counts also include an image breakdown. Decisions omit timings and raw probabilities. |
 
 An invalid request such as `{}` returns HTTP 400 and `{"error":"invalid_request"}`. CLI tracking
 `id` and `raw` are rejected. A wrong route gives 404, wrong media type 415, oversized body 413.
 The limit is 16 MiB. Use a non-browser client with a loopback Host and no Origin.
 There is no authentication, TLS or access log. Use only on a trusted host and never forward the port.
+
+## Local operations
+
+New in v0.4.0. The server also releases the upload timer reference after each request. All share the decision endpoint's 127.0.0.1, Host and Origin restrictions. The server starts listening after loading and any warm-up. Wait for `ready` on stderr.
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:8000/health
+curl --noproxy '*' -fsS -H 'Content-Type: application/json' \
+  --data-binary @color.json http://127.0.0.1:8000/v1/systemone/count_tokens
+```
+
+| GET without a body | Response |
+|---|---|
+| `/health` | 200 and `{"status":"ok"}` when serving, even during inference or with a full queue. This does not guarantee a free slot or test GPU health. |
+| `/v1/models` | One fixed model ID with `decisions` and `vision` capabilities. The model and `/props` report `modalities.vision=true`. Model architecture lists text and image inputs and text output. No chat generation or model switching. |
+| `/props` | Package version (null if unavailable), precision, CPU ISA, startup cache configuration, input and connection limits, and timeouts. |
+| `/metrics` | Prometheus text format. No request bodies, file paths or per-user data. |
+
+A wrong method on a known route returns 405 with `Allow` (`GET` above, `POST` for decisions and token counts). Unknown routes return 404.
+
+GET requests skip the decision queue but share the connection limit. At that limit or during shutdown, expect a possible 503 or disconnect. Metrics cover one process. `torifuda_running` and `torifuda_waiting` report active and queued jobs. `torifuda_completed_total` and `torifuda_failed_total` count successes and failures of started decisions and token checks. `torifuda_duration_seconds_sum` and `torifuda_duration_seconds_count` give total execution seconds and sample count. They exclude queue time, rejections before execution and response delivery. Work already started counts when it finishes, even after a disconnect or 504.
+
+`POST /v1/systemone/count_tokens` takes the same JSON, queue, timeout, encoding and image preprocessing as a decision. It skips inference and returns `model` and `usage`. The total `input_tokens` includes `image_tokens`. Both POST routes accept up to 4,096 tokens including images. Longer inputs get 400 `too_many_tokens`. Counting neither reserves a slot nor caches input for the next decision.
+
+Both POST routes accept `files` as an alias for `images`. Sending both, even as empty arrays, gives 400 `invalid_images`. Supply at most one PNG or JPEG data URL. Audio, multipart and HTTP batches are unsupported.
 
 ## Answer types
 
@@ -150,12 +175,19 @@ We connected each client directly to BF16 and standalone Q4 on an RTX 3060 with 
 | SDK | Defaults that worked | Settings and limits |
 |---|---|---|
 | systemone-client 0.1.0 sync and async | Omit the model for text and joint questions. 30 seconds per HTTP operation | No `images` argument. Rejects an 11-level score before sending. No automatic retry |
-| typesafe-sdk 0.7.6 sync and async | `jev-latest`, short text and an 11-level score. Decodes level IDs as integers. 10 seconds per HTTP operation | Send PNG and JPEG via `extra_body`. Set `compression=False`. Uncompressed `assets` use multipart and get 415 |
+| typesafe-sdk 0.7.6 sync and async | `jev-latest`, short text and an 11-level score. Decodes level IDs as integers. 10 seconds per HTTP operation | Send PNG and JPEG via `images` in `extra_body`. Set `compression=False` for text and images. Uncompressed `assets` use multipart and get 415 |
 | jev-systemone 0.1.1 | `jev-latest`, text and joint questions. 10 seconds per `fetch` | Rejects an 11-level score before sending. `systemOne` drops `images` and can return 200 for text alone. Do not use this call for images |
 
 When zstd is available, TypeSafe defaults to compressing bodies of 1,024 bytes or more. This gives 400 for long text and images. Structured instructions and null choice descriptions also give 400. TypeSafe and JavaScript retry eligible failures up to twice. TypeSafe also checks a 30-second elapsed time limit when deciding to retry. In mock tests a timeout caused a decision to run twice. Disable retries as shown above to avoid duplicates.
 
 `joint.json` asks two questions about one input. Send separate inputs in separate calls. An array in `state` still gives one response. For the BF16 return example, the CLI gave `0.9961891770362854` in `raw.intent.return`. Both `model.decide()` and HTTP gave `0.9962` in `answers.intent.probabilities.return`. Remove the CLI `id` before posting.
+
+### Go clients
+
+With Go 1.27.5 and a mock classifier on loopback, both SDKs sent structured `state`, mixed choice, score and noul questions, and one image. We checked decoded keys and probabilities. Use `http://127.0.0.1:8000` and keep external URLs and real API keys out of the client environment.
+
+- [go-llama.cpp/systemone](https://pkg.go.dev/github.com/zchee/go-llama.cpp/systemone) (`8ce4d215ea63`) used `Evaluate` with `llama.WithNoRetry()`. Setting both `Files` and `Images` failed before sending. Two images or an unsupported model returned HTTP 400.
+- [sysone](https://pkg.go.dev/github.com/tsai-danny/sysone) (`8443d7c32e21`) handled `WithJSONState`, images via `WithImages(...).WithTextState(...)`, and `Health`, `Models` and `Props`. Use GET directly for fields the SDK omits.
 
 ## Lifecycle
 
@@ -168,7 +200,7 @@ setup and any `--warm` prefetch. Wait for the JSON `ready` line on stderr. With 
 use the port in that line. One thread loads the model, runs one decision at a time and closes it.
 
 The server sends `ready` once. Its `gpu` and `expert_cache` fields describe startup. The server
-no longer writes cache changes to stderr, even with a large profile. HTTP responses omit cache
+no longer writes cache changes to stderr, even with a large profile. Decision responses omit cache
 state. To inspect it after a decision, run the classifier in Python and read `model.cache_status`
 inside its context. Keep reading the server's stderr until exit to collect any errors.
 

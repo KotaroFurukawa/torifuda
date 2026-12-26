@@ -1,4 +1,4 @@
-# Third-party notices for Torifuda 0.3.0
+# Third-party notices for Torifuda 0.4.0
 
 KotaroFurukawa licenses Torifuda's original code, documentation and examples
 under the [MIT License](LICENSE). The distribution also contains the Qwen4
@@ -6,7 +6,7 @@ tokenization pattern described below, covered by Apache-2.0. The package
 metadata lists both licenses because they cover different parts.
 
 Torifuda grew out of a local Clef-2 implementation developed alongside Strata.
-Version 0.3.0 adds ordered batches of up to eight inputs in the CLI and
+Version 0.3.0 introduced ordered batches of up to eight inputs in the CLI and
 Python. Each input has its own computation. With Q4 expert weights, inputs
 can share transfers within a layer. The local SystemOne endpoint accepts
 one input per request. Each input can contain multiple questions.
@@ -19,7 +19,8 @@ Torifuda builds against a separate, unmodified Strata checkout.
 Torifuda uses [Strata](https://github.com/Niko1221/Strata) as a build dependency
 for its Qwen4 kernels. The Git entry at `third_party/strata` pins the source
 revision. The source tar records that commit in `STRATA_REVISION` and
-excludes the Strata sources. The following notice comes from Strata's [LICENSE](https://github.com/Niko1221/Strata/blob/7db50583baa0cb355bcb156cd51651260c771546/LICENSE).
+excludes the separate checkout. The BF16 mixer in `native/bridge.cu` adapts
+`hc_mix_kernel` from Strata’s `engine/src/q4lite/q4_glue.cu`. The following notice comes from Strata's [LICENSE](https://github.com/Niko1221/Strata/blob/7db50583baa0cb355bcb156cd51651260c771546/LICENSE).
 
 ```text
 MIT License
