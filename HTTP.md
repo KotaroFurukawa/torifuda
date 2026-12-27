@@ -79,7 +79,7 @@ GET requests skip the decision queue but share the connection limit. At that lim
 
 `POST /v1/systemone/count_tokens` takes the same JSON, queue, timeout, encoding and image preprocessing as a decision. It skips inference and returns `model` and `usage`. The total `input_tokens` includes `image_tokens`. Single decisions and token counts accept up to 4,096 tokens including images. Longer inputs get 400 `too_many_tokens`. Counting neither reserves a slot nor caches input for the next decision.
 
-Each input accepts `files` as an alias for `images`. Sending both, even as empty arrays, gives `invalid_images`. Single decisions and counts return 400. A batch marks only the affected item. Supply at most one PNG or JPEG data URL. Audio and multipart are unsupported.
+Each input accepts `files` as an alias for `images`. Sending both, even as empty arrays, gives `invalid_images`. Single decisions and counts return 400. A batch marks only the affected item. Supply at most one PNG or JPEG data URL. Audio and multipart are unsupported. A `state` deeper than 1,000 nested objects or arrays gives `invalid_request` (400 for a single decision or count, an item error for a batch). If parsing the JSON itself fails, the whole request gets 400.
 
 ## Explicit HTTP batches
 

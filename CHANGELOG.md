@@ -8,6 +8,7 @@
 - The 120 seconds include queue time and the whole job. A batch delays later calls. A 504 returns no results, including finished items. Started work continues after timeout or disconnect. Disable automatic retries.
 - `/metrics` counts a batch as one job. `torifuda_batch_items_completed_total` and `torifuda_batch_items_failed_total` count items in completed lists.
 - Use `doctor --q4-parent` with an existing directory to compare free bytes with the logical file total. Allow for filesystem overhead even with zero shortfall. The check reserves no space.
+- Check `state` nesting consistently before and after inference. An extremely deep input could previously stop the classifier. The limit is 1,000 nested objects and arrays.
 - Rebuild both API 4 libraries and verify existing weights. No reconversion is needed. OpenMP defaults are unchanged. See the README before trying the optional GNU setting `GOMP_SPINCOUNT=5000`.
 
 ## v0.4.0 changes since v0.3.0

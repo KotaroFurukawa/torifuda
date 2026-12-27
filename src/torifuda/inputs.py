@@ -155,6 +155,9 @@ def encode(schema, processor, request):
         encoded = schema.encode_record(
             processor.tokenizer, record, max_length=CONTEXT + 1, processor=processor
         )
+    except RecursionError as exc:
+        # encode_record renders state again inside the reference encoder.
+        raise Invalid("invalid_request") from exc
     except ValueError as exc:
         if str(exc).startswith("schema requires "):
             raise Invalid("too_many_tokens") from exc

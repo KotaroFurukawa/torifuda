@@ -327,6 +327,29 @@ class LoopbackTests(unittest.TestCase):
         rows = [json.loads(sample(state=f"private-{i}")) if i is not None else {} for i in indices]
         return self.post(json.dumps({"requests": rows}).encode(), path=http.BATCH)
 
+    def test_deep_state_rejection_and_recovery(self):
+        deep = sample().replace(b'"private"', b"[" * 1001 + b"0" + b"]" * 1001)
+        with self.running("stop"):
+            for path in (http.COUNT, http.DECIDE):
+                sock = self.post(deep, path=path)
+                self.expect("queued")
+                self.response(sock, 400, "invalid_request")
+            data = b'{"requests":[' + deep + b"," + sample(state="private-2") + b"]}"
+            sock = self.post(data, path=http.BATCH)
+            for event in ("queued", "start 2", "done 2"):
+                self.expect(event)
+            with HTTPResponse(sock) as reply:
+                reply.begin()
+                self.assertEqual(reply.status, 200)
+                bad, good = json.loads(reply.read())["results"]
+                self.assertEqual(bad, {"error": "invalid_request"})
+                self.assertIn("answers", good)
+            sock.close()
+            self.response(self.queue(3), 200)
+            self.expect("start 3")
+            self.expect("done 3")
+            self.proc.terminate()
+
     def test_batch_fifo_and_metrics(self):
         with self.running("stop"):
             self.assertEqual(self.get("/props")["max_batch_size"], 8)

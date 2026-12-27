@@ -507,6 +507,21 @@ class LifecycleTests(unittest.TestCase):
             with self.session() as retry:
                 self.assertTrue(retry.decide({})["ok"])
 
+    def test_second_state_render_recursion_is_an_input_error(self):
+        from torifuda.inputs import encode
+        from torifuda.protocol import MODEL, Invalid
+
+        schema = Mock()
+        schema.render.return_value = "[]"
+        schema.encode_record.side_effect = RecursionError
+        processor = Mock()
+        processor.tokenizer.max_bytes = 4096
+        processor.tokenizer.reserved.search.return_value = None
+        request = {"model": MODEL, "state": [], "questions": {"q": {"type": "noul"}}}
+        with self.assertRaisesRegex(Invalid, "^invalid_request$"):
+            encode(schema, processor, request)
+        schema.encode_record.assert_called_once()
+
     def test_count_tokens_only_encodes(self):
         from torifuda.protocol import Invalid
 

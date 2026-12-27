@@ -176,6 +176,28 @@ class Decisions(unittest.TestCase):
             with self.assertRaises(Invalid):
                 validate(body(questions={"q": invalid}))
 
+    def test_state_depth_is_independent_of_result_call_stack(self):
+        def nested_result(request, frames):
+            if frames:
+                return nested_result(request, frames - 1)
+            return result(request, {"q": {"0": 0.5, "1": 0.5}}, 120, 0)
+
+        value = 0
+        for i in range(1000):
+            value = [value] if i % 2 else {"x": value}
+        request = body(state=value)
+        validate(request)
+        self.assertIn("answers", nested_result(request, 50))
+        for invalid in ([value], {"x": value}):
+            with self.assertRaisesRegex(Invalid, "invalid_request"):
+                validate(body(state=invalid))
+        shared = value[0]
+        validate(body(state=[shared, shared]))
+        cycle = []
+        cycle.append(cycle)
+        with self.assertRaisesRegex(Invalid, "invalid_request"):
+            validate(body(state=cycle))
+
     def test_bad_json(self):
         for bad in (
             b"[]",

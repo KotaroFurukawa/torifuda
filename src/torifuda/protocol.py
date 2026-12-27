@@ -20,6 +20,7 @@ IMAGE_LIMIT = 10 << 20
 PIXELS = 24_000_000
 CONTEXT = 4096
 BUDGET = 384
+MAX_STATE_DEPTH = 1000
 MAX_QUESTIONS = 64
 MAX_CHOICES = 128
 MAX_LEVELS = 64
@@ -59,20 +60,29 @@ def nonblank(value):
 
 
 def check_json(value):
-    # Keep the Python entry point consistent with string keys in JSON requests.
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
+    # The same state is checked before inference and again from a deeper
+    # call stack when building the result. Its validity must not depend on
+    # how many Python frames are available. Count only open containers.
+    stack = [iter((value,))]
+    while stack:
+        try:
+            item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(item, (dict, list)):
+            if len(stack) > MAX_STATE_DEPTH:
                 raise Invalid("invalid_request")
-            check_json(item)
-    elif isinstance(value, list):
-        for item in value:
-            check_json(item)
-    elif isinstance(value, float):
-        if not math.isfinite(value):
+            if isinstance(item, dict):
+                if not all(isinstance(key, str) for key in item):
+                    raise Invalid("invalid_request")
+                item = item.values()
+            stack.append(iter(item))
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise Invalid("invalid_request")
+        elif item is not None and not isinstance(item, (int, str)):
             raise Invalid("invalid_request")
-    elif value is not None and not isinstance(value, (int, str)):
-        raise Invalid("invalid_request")
 
 
 def validate(request):
@@ -86,10 +96,7 @@ def validate(request):
     questions = request.get("questions")
     if not isinstance(questions, dict) or not 1 <= len(questions) <= MAX_QUESTIONS:
         raise Invalid("invalid_question")
-    try:
-        check_json(request["state"])
-    except RecursionError as exc:
-        raise Invalid("invalid_request") from exc
+    check_json(request["state"])
     images = request.get("images", [])
     if not isinstance(images, list) or len(images) > 1:
         raise Invalid("invalid_images")
