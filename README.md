@@ -81,7 +81,7 @@ of questions because even their order can change an answer.
 
 ## Earlier development tests
 
-On the RTX 3060, candidate `4eb8748` ran one warm standard Q4 HTTP server for 14,404 seconds with default OpenMP waiting. Across 849 cycles, all 16,131 text and image decisions matched the reference responses, including probabilities. Each cycle also included a token count. Median latency for a short request was 0.49 s alone and 7.61 s behind an eight-input batch containing a 4,096-token input. The workload was fixed. This test does not establish a worst case or long-term memory bound.
+On the RTX 3060, candidate `f90fb6d` ran one warm standard Q4 HTTP server for 14,407 seconds with default OpenMP waiting. Across 847 cycles, all 16,093 text and image decisions matched the reference responses, including probabilities. Each cycle also included a token count. Median latency for a short request was 0.49 s alone and 7.62 s behind an eight-input batch containing a 4,096-token input. Median process RSS and PSS in the last ten minutes were 332 and 698 KiB higher than in the first ten minutes. The workload was fixed. This test does not establish a worst case or long-term memory bound.
 
 On the RTX 3060 above, development build `49528fa` served a fixed HTTP sequence for eight
 hours in BF16 and two hours in Q4. Median idle anonymous memory in Q4 increased by about
