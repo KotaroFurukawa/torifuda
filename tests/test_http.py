@@ -203,6 +203,20 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(model.decide.call_count, 2)
         self.assertEqual(model.count_tokens.call_count, 2)
 
+    def test_batch_has_no_separate_transport_allowance(self):
+        with patch.object(self.server, "submit") as submit:
+            for extra, status in [
+                ("Origin: null", 403),
+                ("Host: localhost:8000", 403),
+                ("Content-Encoding: gzip", 400),
+                ("Transfer-Encoding: chunked", 400),
+                ("Content-Length: 0", 411),
+            ]:
+                self.assertEqual(self.send(path=http.BATCH, extra=extra + "\r\n")[0], status)
+            with patch.object(http, "LINE_LIMIT", 1):
+                self.assertEqual(self.send(path=http.BATCH)[0], 413)
+            submit.assert_not_called()
+
     def test_operations_boundaries(self):
         for path in http.READ_PATHS:
             self.assertEqual(self.send(path=path)[0], 405)

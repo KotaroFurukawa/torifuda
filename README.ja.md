@@ -8,9 +8,11 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 単独判定の Q4 では、長文でも Expert の重み準備に 4 スレッドを使います。BF16 は従来どおり、768 token 以下で 4、それを超えると 6 です。これは重み準備の設定で、プロセス全体のスレッド数の上限ではありません。OpenMP の待機設定は変更しません。
 
+CPU の使用量を抑えたい場合、GNU OpenMP を使う専用プロセスで、起動コマンドの先頭に `GOMP_SPINCOUNT=5000` を付けて比較できます。RTX 3060 と Xeon Silver 4108 で標準 Q4 の重みが温まった状態では、文章・画像 600 件の合計 CPU 時間が約 28% 減り、合計応答時間はほぼ同じでした。他の OpenMP 処理にも影響し、入力によって待ち時間が増えます。元に戻すには指定を外して再起動します。
+
 **v0.4.0（Pre-release）** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
 
-すでに揃った入力には [CLI・Python の複数入力](#複数の入力をまとめて判定する)を使えます。RTX 3060 12 GiB では標準 Q4 で 4 件から試し、最初の応答を急ぐ場合は単独で判定します。HTTP は 1 要求 1 入力で、複数の設問を指定できます。
+すでに揃った入力には [CLI・Python の複数入力](#複数の入力をまとめて判定する)を使えます。RTX 3060 12 GiB では標準 Q4 で 4 件から試し、最初の応答を急ぐ場合は単独で判定します。単独 HTTP は 1 入力に複数の設問を指定できます。この開発版では [HTTP バッチ](HTTP.ja.md#明示的な-http-バッチ)でも 1〜8 入力を扱えます。
 
 計算能力 8.9 は試験対応です。RTX 4090 1 枚で既存の `86-real` ビルドと独立 Q4 を使い、開発版 `3546455` で `large-base` の逐次処理と `large-recent` の短文 76 枠での転送共有、長文後の共有復帰を確認しました。増設時の延べ 80 判定・丸め前の 190 確率が同じ GPU の標準単独と一致しました。4090 での新規ビルド・変換・BF16 と他の 8.9 機は未確認です。4090 の性能や異なる GPU 間の判定一致は保証しません。
 
@@ -19,7 +21,7 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 | 項目 | 確認した構成と制約 |
 |---|---|
 | ホスト | AVX2・FMA 対応の Linux x86-64。試験機は AVX-512 搭載の Xeon Silver 4108。試験機の RAM は約 93 GiB。最低容量は未確定です。 |
-| GPU | 計算能力 8.6 または 8.9（試験対応）の可視 GPU を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 620.70.06 で確認しました。起動時は余裕を見て 11 GiB 以上の空きが必要です。4090 の試験範囲は上記のとおりです。その他の機種は未確認です。他の GPU 利用は止めておきます。 |
+| GPU | 計算能力 8.6 または 8.9（試験対応）の可視 GPU を 1 枚。RTX 3060 12 GiB と NVIDIA ドライバー 580.196.07 および 620.70.06 で確認しました。起動時は余裕を見て 11 GiB 以上の空きが必要です。4090 の試験範囲は上記のとおりです。その他の機種は未確認です。他の GPU 利用は止めておきます。 |
 | ツール | Git、uv 0.11.26、Python 3.12.3、CMake 3.24 以上（試験は 3.28.3）、Ninja 1.11.1、OpenMP と C++20 対応の GCC/G++ 13.3、GNU ld、readelf、CUDA Toolkit 12.6.3（nvcc 12.6.85）、PyTorch 2.7.1+cu126、動的 CUDA Runtime 12.6.77。 |
 | 保存領域 | BF16 原本に 113,870,203,964 バイト。メモリマップする約 40.96 GB の n-gram 表（PLE）を含みます。別に Git、Strata 作業ツリー（約 193 MiB）、ビルド（1 回約 41 MiB）、仮想環境（約 5.1 GiB）、uv キャッシュ（約 5.1 GiB）、一時ファイルの空きが必要です。リンクにより一部は共有されます。 |
 | 対応範囲 | CLI・Python・[ローカル HTTP](HTTP.ja.md) で 1 件に `choice`（2〜128 択）・`score`（2〜64 段階）・`noul` を計 1〜64 問。ローカル変換した Q4 を選べます。CLI・Python は[複数入力](#複数の入力をまとめて判定する)にも対応します。Q8 重み、動画、1 入力に複数画像、文章生成は対象外です。 |
@@ -160,7 +162,7 @@ export CUDACXX="$CUDAToolkit_ROOT/bin/nvcc"
 
 以前の版をお使いの場合も、新しいシェルから以下の同期と再構築を行い、判定プロセスを起動し直してください。以前のビルド記録と共有ライブラリは元の場所に残します。構築と実行は Torch の依存パッケージが提供する `libcudart.so.12` を共有します。Toolkit の lib ディレクトリを `LD_LIBRARY_PATH` に追加せず、別の Runtime を先にロードする指定を外してください。ドライバーが表示する CUDA 対応上限は選択した Toolkit の版とは別です。
 
-Torifuda 直下で実行します。初回の同期には依存先への接続が必要です。`doctor` の JSON で `build_errors`（構築ツール）と `runtime_errors`（CPU・Torch・GPU と Runtime）を確認します。原本の保存先の空きは別に確認してください。
+Torifuda 直下で実行します。初回の同期には依存先への接続が必要です。`doctor` の JSON で `build_errors`（構築ツール）と `runtime_errors`（CPU・Torch・GPU と Runtime）を確認します。原本の保存先の空きは別に確認してください。依存パッケージは展開して使います。圧縮 wheel を直接 Python の検索パスに置くと、バージョンの参照後にファイルが開いたままになる場合があります。
 
 ```bash
 uv sync --locked --python 3.12
@@ -275,8 +277,21 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-co
 
 既定は BF16 です。Q4 にすると保存量と転送量が減ります。量子化で確率・順位・回答が変わる場合があります。使う前に、用途に合わせた正答付きの例で評価してください。上のビルドと BF16 原本の検証、コードの確認と同意を済ませ、同じ CUDA 環境で GPU を専用に使います。出力先は原本と Git 作業ツリーの外で親ディレクトリがある**未作成のパス**にします。追加で 65,847,590,097 バイトに加え、ファイルシステムの管理領域や通常動作用の空きが必要です。変換後も大容量の CPU メモリと同じ GPU が必要です。
 
+この開発版の `doctor --q4-parent` には変換先の既存の親ディレクトリを指定します。
+`q4_bytes`、`q4_parent_free`、`q4_shortfall` はバイト単位です。容量不足なら
+`storage_errors` を確認し、別の保存先を選びます。空きの予約や書込み権限の検査はしません。
+既存の検証済み Q4 を使う場合はこの引数を省きます。
+
+RTX 3060 と約 93 GiB の RAM で、公開 v0.4.0 による変換 1 回は約 407 秒でした。
+一時出力と完成品を合わせたファイルの割当量は観測上最大 61.33 GiB でした。
+仮想環境と uv キャッシュを同じファイルシステムに置いた例では、両方合わせて約 5.04 GiB を使いました。
+32 GiB・64 GiB 機での性能と起動は未確認です。Q4 だけでも全重みは約 61.33 GiB あります。
+全量を RAM に置く必要はありませんが、他の作業やページキャッシュの入れ替わりで遅くなる可能性があります。
+実運用に近い文章と画像で、`memory_kib.MemAvailable`、スワップと読み込み待ちを確認してください。
+
 ```bash
 export CLEF2_Q4=/path/to/new-clef2-q4
+uv run --frozen --offline torifuda doctor --q4-parent "$(dirname "$CLEF2_Q4")"
 uv run --frozen --offline python tests/q4_smoke.py
 uv run --frozen --offline torifuda pack-q4 --source "$CLEF2_SRC" --output "$CLEF2_Q4"
 uv run --frozen --offline torifuda verify --format q4 --source "$CLEF2_Q4" --trust-model-code
@@ -386,7 +401,7 @@ uv run --frozen --offline torifuda decide --source "$CLEF2_SRC" --file joint.jso
 ヘッドは設問ごとに実際の候補数でスコアを分けます。`choice` は各 2〜128 択で、[score と noul](HTTP.ja.md#回答の種類) も含めて 1〜64 問、
 **全体で** 4,096 トークンです。不正な設問や上限超過があれば入力全体を拒否します。
 
-`joint.json` は 1 入力・2 問・1 応答です。別の画像が 2 枚なら 2 入力です。画像ごとに 1 行ずつ送るか、HTTP を 2 回呼びます。`state` の配列は 1 件の構造化データです。
+`joint.json` は 1 入力・2 問・1 応答です。別の画像が 2 枚なら 2 入力です。画像ごとに 1 行ずつ送るか、単独 HTTP を 2 回呼ぶか、HTTP バッチの配列に 2 件を入れます。`state` の配列は 1 件の構造化データです。
 
 ### 確率を読み取る
 
@@ -461,7 +476,7 @@ Python では `torifuda.runtime.classifier` を使い、`with classifier(Path(so
 | Python `decide_many` | 各要素が `decide` の応答辞書 | 該当位置に `{"error": コード}` |
 | Python `classify_many` | 各要素が `raw` 欄を加えた応答辞書 | 該当位置に `{"error": コード}` |
 | CLI `decide`・`batch` | `raw` と任意の `id` を含む JSON 1 行 | `error`、`line` と、取得・検証できた場合は `id` |
-| [HTTP](HTTP.ja.md) | 1 件分の応答。`raw` と画像トークンの内数は省略 | 例えば `{}` なら 400 と `{"error":"invalid_request"}` |
+| [単独 HTTP](HTTP.ja.md) | 1 件分の応答。`raw` と画像トークンの内数は省略 | 例えば `{}` なら 400 と `{"error":"invalid_request"}` |
 
 PyTorch の既定の浮動小数点型は float32、既定デバイスは CPU にしてください。生成時と判定ごとに両方の設定を確認します。CPU・CUDA の autocast や別デバイスのコンテキストを抜け、既定の設定に戻してから再試行してください。処理中はプロセス全体の設定を変えないでください。
 
@@ -501,7 +516,7 @@ uv run --frozen --offline torifuda batch --source "$CLEF2_Q4" --format q4 --batc
 
 `batch` は `--batch-size` の行数が揃うか標準入力が閉じるまで待ちます。上の例は EOF で 3 件・4 問を処理し、入力順に 3 行を返します。1 行ずつ送ってすぐ応答を待つ用途には `decide` を使ってください。プログラムからは標準出力と標準エラーを並行して読み、最後の行の後で標準入力を閉じてください。
 
-- 入力は 1 行に JSON オブジェクト 1 個です。各行の制限、任意の `id`、画像の `images`、成功時の `raw` は `decide` と同じです。順番で対応させるので同じ ID があっても区別できます。HTTP は引き続き 1 要求 1 入力で、配列の `state` は一つの入力です。
+- 入力は 1 行に JSON オブジェクト 1 個です。各行の制限、任意の `id`、画像の `images`、成功時の `raw` は `decide` と同じです。順番で対応させるので同じ ID があっても区別できます。HTTP の単独判定も 1 要求 1 入力で、配列の `state` は一つの入力です。
 - 不正な行も 1 件に数え、その位置に `error`、1 始まりの `line`、取得・検証できた場合は `id` を返します。後続の正常行も処理します。
 
 **受信側で照合してください。** LF で終わる完全な JSON 行を読み取り、入力エラーや最後の端数も含めて入力順に対応させます。件数と終了状態の両方を確認します。全件成功なら終了 0、入力エラーを含めて最後まで処理したら 2 です。行の過不足や途切れ、終了状態との食い違い、異常終了があれば調査してください。

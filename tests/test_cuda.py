@@ -80,6 +80,37 @@ class CudaTests(unittest.TestCase):
             with self.assertRaisesRegex(SetupError, "cu126"):
                 cuda.runtime(torch)
 
+    def test_conversion_space_is_optional_and_separate_from_runtime(self):
+        from torifuda.packing import TOTAL
+
+        with (
+            patch.object(system, "version", return_value="test"),
+            patch.object(system, "check_cpu", return_value="avx2"),
+            patch.object(system, "check_gpu", return_value={}),
+            patch.object(cuda, "load_torch"),
+            patch("torifuda.build.load", return_value=(None, SimpleNamespace(cpu_isa="avx2", built_isa=[]))),
+            patch.object(system.shutil, "disk_usage", return_value=SimpleNamespace(free=1)) as disk,
+        ):
+            info = system.doctor(runtime_only=True)
+            self.assertEqual(info["errors"], [])
+            self.assertEqual(info["q4_bytes"], TOTAL)
+            self.assertNotIn("q4_parent_free", info)
+            for free in (TOTAL - 1, TOTAL, TOTAL + 1):
+                disk.side_effect = [SimpleNamespace(free=1), SimpleNamespace(free=free)]
+                info = system.doctor(runtime_only=True, q4_parent=self.root)
+                disk.assert_called_with(self.root)
+                self.assertEqual(info["q4_parent_free"], free)
+                self.assertEqual(info["q4_shortfall"], max(0, TOTAL - free))
+                self.assertEqual(bool(info["errors"]), free < TOTAL)
+                self.assertEqual(info["storage_errors"], info["errors"])
+                self.assertFalse(info["runtime_errors"])
+            disk.side_effect = None
+            for path in (self.path, self.root / "missing"):
+                info = system.doctor(runtime_only=True, q4_parent=path)
+                self.assertIn("--q4-parent", info["storage_errors"][0])
+                self.assertNotIn("q4_shortfall", info)
+                self.assertFalse(info["runtime_errors"])
+
     def test_doctor_isolation(self):
         with (
             patch.object(system, "version", return_value="test"),

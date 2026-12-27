@@ -191,6 +191,9 @@ def main(argv=None):
     inspect.add_argument(
         "--runtime-only", action="store_true", help="check the built libraries without build tools"
     )
+    inspect.add_argument(
+        "--q4-parent", type=Path, help="check available space in an existing Q4 output parent"
+    )
     build = commands.add_parser("build", help="build the native libraries", allow_abbrev=False)
     build.add_argument("--strata-source", type=Path, help="clean Strata Git root at the pinned revision")
     check = commands.add_parser("verify", help="hash all required files", allow_abbrev=False)
@@ -239,7 +242,7 @@ def main(argv=None):
                 parser.error("--image requires --file")
             return run(args)
         if args.command == "doctor":
-            result = doctor(runtime_only=args.runtime_only, cpu_isa=args.cpu_isa)
+            result = doctor(runtime_only=args.runtime_only, cpu_isa=args.cpu_isa, q4_parent=args.q4_parent)
         elif args.command == "build":
             from .build import build as compile_native
 

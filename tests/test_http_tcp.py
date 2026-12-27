@@ -100,6 +100,7 @@ def child(mode, port, cache):
                 return
             yield SimpleNamespace(
                 decide=predict,
+                decide_many=lambda rows: [predict(row) for row in rows],
                 count_tokens=lambda request: {"input_tokens": 99, "image_tokens": 0},
                 cpu_isa="mock",
                 format="bf16",
@@ -152,7 +153,7 @@ class LoopbackTests(unittest.TestCase):
 
     def test_allowed_methods(self):
         with self.running("stop"):
-            for path in (*http.READ_PATHS, http.DECIDE, http.COUNT, "/unknown"):
+            for path in (*http.READ_PATHS, *http.POST_PATHS, "/unknown"):
                 allowed = "GET" if path in http.READ_PATHS else "POST"
                 for method in ("GET", "POST", "DELETE", "HEAD"):
                     if path != "/unknown" and method == allowed:
@@ -227,10 +228,10 @@ class LoopbackTests(unittest.TestCase):
     def connect(self):
         return self.enterContext(socket.create_connection(self.address, timeout=LIMIT))
 
-    def post(self, body, missing=0):
+    def post(self, body, missing=0, *, path=http.DECIDE):
         sock = self.connect()
         headers = (
-            f"POST /v1/systemone HTTP/1.1\r\nHost: localhost:{self.address[1]}\r\n"
+            f"POST {path} HTTP/1.1\r\nHost: localhost:{self.address[1]}\r\n"
             f"Content-Type: application/json\r\nContent-Length: {len(body) + missing}\r\n\r\n"
         )
         sock.sendall(headers.encode() + body)
@@ -311,6 +312,170 @@ class LoopbackTests(unittest.TestCase):
             self.assertGreater(metrics["torifuda_duration_seconds_sum"], 0)
             self.assertEqual(metrics["torifuda_running"], 0)
             self.proc.terminate()
+
+    def batch(self, *indices):
+        rows = [json.loads(sample(state=f"private-{i}")) if i is not None else {} for i in indices]
+        return self.post(json.dumps({"requests": rows}).encode(), path=http.BATCH)
+
+    def test_batch_fifo_and_metrics(self):
+        with self.running("stop"):
+            self.assertEqual(self.get("/props")["max_batch_size"], 8)
+            current = self.batch(0, None, 1)
+            self.expect("queued")
+            self.expect("start 0")
+            single = self.queue(2)
+            self.assertEqual(self.get("/metrics")["torifuda_waiting"], 1)
+            self.release()
+            for event in ("done 0", "start 1", "done 1", "start 2", "done 2"):
+                self.expect(event)
+            with HTTPResponse(current) as reply:
+                reply.begin()
+                self.assertEqual(reply.status, 200)
+                first, error, last = json.loads(reply.read())["results"]
+                self.assertEqual(error, {"error": "invalid_request"})
+                self.assertEqual(first, last)
+                self.assertNotIn("raw", first)
+            self.response(single, 200)
+            bad = self.batch()
+            self.expect("queued")
+            self.response(bad, 400, "invalid_batch")
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_completed_total"], 2)
+            self.assertEqual(metrics["torifuda_failed_total"], 1)
+            self.assertEqual(metrics["torifuda_batch_items_completed_total"], 2)
+            self.assertEqual(metrics["torifuda_batch_items_failed_total"], 1)
+            self.proc.terminate()
+
+    def test_batch_disconnect_and_queue_limit(self):
+        with self.running("stop"):
+            current = self.batch(0, 1)
+            self.expect("queued")
+            self.expect("start 0")
+            current.close()
+            waiting = [self.queue(i) for i in range(2, 6)]
+            self.response(self.batch(6), 503, "unavailable")
+            self.release()
+            for event in ("done 0", "start 1", "done 1"):
+                self.expect(event)
+            for i, sock in enumerate(waiting, 2):
+                self.expect(f"start {i}")
+                self.expect(f"done {i}")
+                self.response(sock, 200)
+            self.proc.terminate()
+
+    def test_batch_running_timeout_and_pending_expiry(self):
+        with self.running("timeout"):
+            current = self.batch(0, 1)
+            self.expect("queued")
+            self.expect("start 0")
+            expired = self.batch(2, 3)
+            self.expect("queued")
+            for sock in (current, expired):
+                self.response(sock, 504, "decision_timeout")
+            self.release()
+            for event in ("done 0", "start 1", "done 1"):
+                self.expect(event)
+            retry = self.queue(4)
+            self.expect("start 4")
+            self.expect("done 4")
+            self.response(retry, 200)
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_completed_total"], 2)
+            self.assertEqual(metrics["torifuda_failed_total"], 0)
+            self.assertEqual(metrics["torifuda_batch_items_completed_total"], 2)
+            self.assertEqual(metrics["torifuda_batch_items_failed_total"], 0)
+            self.proc.terminate()
+
+    def test_batch_rejections_and_all_invalid_items(self):
+        with self.running("stop"):
+            incomplete = self.post(b"{}", missing=1, path=http.BATCH)
+            incomplete.shutdown(socket.SHUT_WR)
+            self.response(incomplete, 400, "incomplete_body")
+            self.response(self.post(b"", http.LINE_LIMIT + 1, path=http.BATCH), 413, "body_too_large")
+            self.assertEqual(self.get("/metrics")["torifuda_duration_seconds_count"], 0)
+            for data, error in [
+                (b'{"requests":[{"state":1,"state":2}]}', "duplicate_key"),
+                (b'{"requests":[1e999]}', "invalid_json"),
+                (b'{"requests":["\\ud800"]}', "invalid_json"),
+                (b'{"requests":[', "invalid_json"),
+                (json.dumps({"requests": [None] * 9}).encode(), "invalid_batch"),
+            ]:
+                sock = self.post(data, path=http.BATCH)
+                self.expect("queued")
+                self.response(sock, 400, error)
+            body = b'{"requests":[null,{}]}'.ljust(http.LINE_LIMIT)
+            sock = self.post(body, path=http.BATCH)
+            self.expect("queued")
+            with HTTPResponse(sock) as reply:
+                reply.begin()
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(json.loads(reply.read()), {"results": [{"error": "invalid_request"}] * 2})
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_failed_total"], 5)
+            self.assertEqual(metrics["torifuda_completed_total"], 1)
+            self.assertEqual(metrics["torifuda_batch_items_failed_total"], 2)
+            self.assertEqual(metrics["torifuda_batch_items_completed_total"], 0)
+            self.assertEqual(metrics["torifuda_duration_seconds_count"], 6)
+            self.proc.terminate()
+
+    def test_disconnected_waiting_batch_keeps_fifo_position(self):
+        with self.running("stop"):
+            first = self.queue(0)
+            self.expect("start 0")
+            abandoned = self.batch(1, None, 2)
+            self.expect("queued")
+            abandoned.close()
+            last = self.queue(3)
+            self.assertEqual(self.get("/metrics")["torifuda_waiting"], 2)
+            self.release()
+            self.expect("done 0")
+            for i in (1, 2, 3):
+                self.expect(f"start {i}")
+                self.expect(f"done {i}")
+            self.response(first, 200)
+            self.response(last, 200)
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_completed_total"], 3)
+            self.assertEqual(metrics["torifuda_batch_items_completed_total"], 2)
+            self.assertEqual(metrics["torifuda_batch_items_failed_total"], 1)
+            self.proc.terminate()
+
+    def test_stop_drains_batch_and_rejects_waiting_jobs(self):
+        with self.running("stop"):
+            active = self.batch(0, 1)
+            self.expect("queued")
+            self.expect("start 0")
+            queued = self.batch(2, 3)
+            self.expect("queued")
+            single = self.queue(4)
+            self.proc.terminate()
+            for sock in (queued, single):
+                self.response(sock, 503, "unavailable")
+            self.release()
+            for event in ("done 0", "start 1", "done 1"):
+                self.expect(event)
+            with HTTPResponse(active) as reply:
+                reply.begin()
+                self.assertEqual(reply.status, 200)
+                expected = http.systemone(SimpleNamespace(decide=decide), sample())
+                self.assertEqual(json.loads(reply.read()), {"results": [expected, expected]})
+        with self.running("stop", self.address[1]):
+            self.response(self.queue(5), 200)
+            self.expect("start 5")
+            self.expect("done 5")
+            self.proc.terminate()
+
+    def test_batch_failure_stops_without_retry(self):
+        with self.running("failure"):
+            current = self.batch(0, 1)
+            self.expect("queued")
+            self.expect("start 0")
+            waiting = self.batch(2)
+            self.expect("queued")
+            self.release()
+            self.expect("failed")
+            self.response(current, 500, "decision_failed")
+            self.response(waiting, 503, "unavailable")
 
     def test_count_does_not_decide(self):
         with self.running("stop"):

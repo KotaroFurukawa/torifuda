@@ -167,14 +167,16 @@ def libraries():
     )
 
 
-def doctor(*, runtime_only=False, cpu_isa="auto"):
-    from . import cuda
+def doctor(*, runtime_only=False, cpu_isa="auto", q4_parent=None):
+    from . import cuda, packing
 
     report = {
         "platform": platform.platform(),
         "python": platform.python_version(),
         "disk_free": shutil.disk_usage(ROOT).free,
         "model_bytes": 113870203964,
+        "q4_bytes": packing.TOTAL,
+        "min_free_vram": MIN_FREE,
         "cpu_isa_requested": cpu_isa,
         "cpu_requirements": {k: sorted(v) for k, v in TARGETS.items()},
         "packages": {name: version(name) for name in ("torch", "numpy", "pillow", "tiktoken", "safetensors")},
@@ -212,6 +214,21 @@ def doctor(*, runtime_only=False, cpu_isa="auto"):
             else "unknown"
         )
     report["runtime_errors"] = errors.copy()
+    # An installed Q4 needs no conversion space. Only check a requested destination.
+    storage = []
+    if q4_parent is not None:
+        try:
+            if not q4_parent.is_dir():
+                raise NotADirectoryError
+            free = shutil.disk_usage(q4_parent).free
+            report["q4_parent_free"] = free
+            report["q4_shortfall"] = max(0, packing.TOTAL - free)
+            if free < packing.TOTAL:
+                storage.append("Insufficient space for Q4. Choose another output parent or reuse verified Q4")
+        except OSError:
+            storage.append("Specify an accessible existing directory for --q4-parent")
+    report["storage_errors"] = storage
+    errors.extend(storage)
     if runtime_only:
         report["errors"] = errors
         return report

@@ -6,7 +6,7 @@ To choose a CPU path add `--cpu-isa avx2` or `--cpu-isa avx512` at startup. For 
 
 After the [build and verification](README.md), start one process on a dedicated GPU.
 
-v0.3.0 and v0.2.0 users can [reuse verified weights](README.md#upgrade-from-v030-or-v020) after rebuilding and repeating verification. The decision response format is unchanged. Send one input per request, with up to 64 questions. Use the CLI or Python for batches.
+v0.3.0 and v0.2.0 users can [reuse verified weights](README.md#upgrade-from-v030-or-v020) after rebuilding and repeating verification. The decision response format is unchanged. A single decision takes one input with up to 64 questions. See [explicit HTTP batches](#explicit-http-batches) for the development extension.
 
 ```bash
 uv run --frozen --offline torifuda serve --source "$CLEF2_SRC" --port 8000
@@ -75,11 +75,49 @@ curl --noproxy '*' -fsS -H 'Content-Type: application/json' \
 
 A wrong method on a known route returns 405 with `Allow` (`GET` above, `POST` for decisions and token counts). Unknown routes return 404.
 
-GET requests skip the decision queue but share the connection limit. At that limit or during shutdown, expect a possible 503 or disconnect. Metrics cover one process. `torifuda_running` and `torifuda_waiting` report active and queued jobs. `torifuda_completed_total` and `torifuda_failed_total` count successes and failures of started decisions and token checks. `torifuda_duration_seconds_sum` and `torifuda_duration_seconds_count` give total execution seconds and sample count. They exclude queue time, rejections before execution and response delivery. Work already started counts when it finishes, even after a disconnect or 504.
+GET requests skip the decision queue but share the connection limit. At that limit or during shutdown, expect a possible 503 or disconnect. Metrics cover one process. `torifuda_running` and `torifuda_waiting` report active and queued jobs. `torifuda_completed_total` and `torifuda_failed_total` count successes and failures of started single decisions, batches and token checks. `torifuda_duration_seconds_sum` and `torifuda_duration_seconds_count` give total execution seconds and sample count. They exclude queue time, rejections before execution and response delivery. Work already started counts when it finishes, even after a disconnect or 504.
 
-`POST /v1/systemone/count_tokens` takes the same JSON, queue, timeout, encoding and image preprocessing as a decision. It skips inference and returns `model` and `usage`. The total `input_tokens` includes `image_tokens`. Both POST routes accept up to 4,096 tokens including images. Longer inputs get 400 `too_many_tokens`. Counting neither reserves a slot nor caches input for the next decision.
+`POST /v1/systemone/count_tokens` takes the same JSON, queue, timeout, encoding and image preprocessing as a decision. It skips inference and returns `model` and `usage`. The total `input_tokens` includes `image_tokens`. Single decisions and token counts accept up to 4,096 tokens including images. Longer inputs get 400 `too_many_tokens`. Counting neither reserves a slot nor caches input for the next decision.
 
-Both POST routes accept `files` as an alias for `images`. Sending both, even as empty arrays, gives 400 `invalid_images`. Supply at most one PNG or JPEG data URL. Audio, multipart and HTTP batches are unsupported.
+Each input accepts `files` as an alias for `images`. Sending both, even as empty arrays, gives `invalid_images`. Single decisions and counts return 400. A batch marks only the affected item. Supply at most one PNG or JPEG data URL. Audio and multipart are unsupported.
+
+## Explicit HTTP batches
+
+This Torifuda extension is available on the development branch. Use the single-input route with the published v0.4.0 or existing SDKs. Check that `GET /props` reports `max_batch_size` of 8. With the server running, try this from the project root in another terminal. It classifies text and an image independently and returns them in order.
+
+```bash
+uv run --frozen --offline python - <<'PY'
+import base64, http.client, json
+from pathlib import Path
+
+text = json.loads(Path("example.json").read_bytes())
+text.pop("id", None)
+photo = json.loads(Path("color.json").read_bytes())
+photo["images"] = ["data:image/png;base64," + base64.b64encode(Path("examples/red.png").read_bytes()).decode()]
+body = json.dumps({"requests": [text, photo]}).encode()
+conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=135)
+try:
+    conn.request("POST", "/v1/systemone/batch", body, {"Content-Type": "application/json"})
+    reply = conn.getresponse()
+    data = reply.read()
+    if reply.status != 200:
+        raise RuntimeError(reply.status)
+    results = json.loads(data)["results"]
+    if len(results) != 2:
+        raise RuntimeError("Incomplete batch response")
+    for i, item in enumerate(results):
+        print(i, item.get("error") or item["answers"])
+finally:
+    conn.close()
+PY
+```
+
+- Send only `{"requests":[…]}` to `POST /v1/systemone/batch`. Supply 1–8 single-decision objects, each with 1–64 questions, at most one image and up to 4,096 tokens including the image. Inputs have separate contexts.
+- The response is `{"results":[…]}`. Each position holds a single-decision result or an error such as `{"error":"too_many_tokens"}` for a 4,097-token item. HTTP 200 can include errors at every position. Invalid JSON, duplicate keys at any level, a malformed envelope or an empty or oversized list cause HTTP 400 for the whole request. On 200, check every item and resubmit only corrected inputs.
+- The entire body must fit in 16 MiB or the server returns 413. Images that pass input structure and header checks together must fit in 10 MiB after Base64 decoding and 24 million original pixels. An image over its individual limit fails that item. Exceeding either total rejects the batch before inference with 400 `batch_images_too_large`. The same Host, Origin, encoding and transfer rules apply.
+- Standard Q4 groups valid inputs in order up to 4,096 tokens per group and shares expert transfers when possible. BF16 or insufficient sharing space gives serial execution. An inference failure never triggers a serial retry.
+- All routes share eight connections. Single decisions, counts and batches share four queue slots, a ten-second upload limit and a deadline of 120 seconds from admission. Order follows queue admission after upload. Each batch occupies one FIFO job. A running batch holds the owner until completion. Use smaller batches to reduce delays for other callers. Separate requests are never automatically combined. Expiry cancels queued work. Disconnecting alone leaves queued work eligible to run. A disconnect or 504 can leave started work running. Disable automatic retries to avoid duplicate work.
+- In `/metrics`, a completed result list counts as one successful job. The counters `torifuda_batch_items_completed_total` and `torifuda_batch_items_failed_total` count successful and invalid batch items. Whole-request failures add no item counts.
 
 ## Answer types
 
@@ -180,7 +218,7 @@ We connected each client directly to BF16 and standalone Q4 on an RTX 3060 with 
 
 When zstd is available, TypeSafe defaults to compressing bodies of 1,024 bytes or more. This gives 400 for long text and images. Structured instructions and null choice descriptions also give 400. TypeSafe and JavaScript retry eligible failures up to twice. TypeSafe also checks a 30-second elapsed time limit when deciding to retry. In mock tests a timeout caused a decision to run twice. Disable retries as shown above to avoid duplicates.
 
-`joint.json` asks two questions about one input. Send separate inputs in separate calls. An array in `state` still gives one response. For the BF16 return example, the CLI gave `0.9961891770362854` in `raw.intent.return`. Both `model.decide()` and HTTP gave `0.9962` in `answers.intent.probabilities.return`. Remove the CLI `id` before posting.
+`joint.json` asks two questions about one input. With an SDK, send separate inputs in separate calls. An array in `state` still gives one response. For the BF16 return example, the CLI gave `0.9961891770362854` in `raw.intent.return`. Both `model.decide()` and HTTP gave `0.9962` in `answers.intent.probabilities.return`. Remove the CLI `id` before posting.
 
 ### Go clients
 

@@ -8,9 +8,11 @@ English · [日本語](README.ja.md)
 
 Single-input Q4 inference uses four threads to stage expert weights at all input lengths. BF16 keeps four threads up to 768 tokens and six for longer inputs. Other work can use additional threads. Torifuda leaves the OpenMP waiting policy unchanged.
 
+To reduce CPU use with GNU OpenMP, try prefixing the launch command of a dedicated process with `GOMP_SPINCOUNT=5000`. On an RTX 3060 and Xeon Silver 4108 with warm standard Q4 weights, total CPU time fell by about 28% across 600 text and image inputs with little change in total response time. The setting affects other OpenMP work in the process and can increase latency for individual inputs. Remove the prefix and restart to revert.
+
 **v0.4.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
-For inputs you already have, try [CLI or Python batches](#classify-several-inputs-together). On the RTX 3060 12 GiB, start with standard Q4 and four inputs. Use a single decision when the first reply matters most. HTTP accepts one input with one or more questions per request.
+For inputs you already have, try [CLI or Python batches](#classify-several-inputs-together). On the RTX 3060 12 GiB, start with standard Q4 and four inputs. Use a single decision when the first reply matters most. Single HTTP requests take one input with one or more questions. This development version also supports [explicit HTTP batches](HTTP.md#explicit-http-batches) of 1–8 inputs.
 
 Torifuda accepts compute capability 8.9 experimentally. On one RTX 4090 with an existing `86-real` build and standalone Q4, development revision `3546455` ran `large-base` sequentially and shared transfers with 76 short slots in `large-recent`, including after a long input. All 80 decisions and 190 unrounded probabilities matched single decisions with the standard cache on that card. Fresh builds, conversion and BF16 on the 4090 remain untested, as do other 8.9 devices. These tests do not establish 4090 performance or identical answers across GPUs.
 
@@ -19,7 +21,7 @@ Torifuda accepts compute capability 8.9 experimentally. On one RTX 4090 with an 
 | Requirement | Tested configuration and limits |
 |---|---|
 | System | Linux x86-64 with AVX2 and FMA. Tested on a Xeon Silver 4108 with AVX-512. About 93 GiB of RAM on the test machine. Minimum RAM is unknown. |
-| GPU | One visible GPU with compute capability 8.6 or 8.9 (experimental). Tested on an RTX 3060 12 GiB with NVIDIA driver 620.70.06. Startup requires at least 11 GiB free. See the RTX 4090 limits above. Other models are untested. Leave the GPU idle. |
+| GPU | One visible GPU with compute capability 8.6 or 8.9 (experimental). Tested on an RTX 3060 12 GiB with NVIDIA drivers 580.196.07 and 620.70.06. Startup requires at least 11 GiB free. See the RTX 4090 limits above. Other models are untested. Leave the GPU idle. |
 | Tools | Git, uv 0.11.26, Python 3.12.3, CMake ≥3.24 (tested 3.28.3), Ninja 1.11.1, GCC/G++ 13.3 with OpenMP and C++20, GNU ld, readelf, CUDA Toolkit 12.6.3 (nvcc 12.6.85), PyTorch 2.7.1+cu126 and shared CUDA Runtime 12.6.77. |
 | Storage | 113,870,203,964 bytes for the BF16 release, including the 40.96 GB memory-mapped n-gram table (PLE). Also allow for Git, the Strata working tree (~193 MiB), build (~41 MiB per run), virtual environment (~5.1 GiB), uv cache (~5.1 GiB) and temporary files. Cache links may share space. |
 | Scope | 1–64 `choice` (2–128 options), `score` (2–64 levels) or `noul` questions via CLI, Python or [local HTTP](HTTP.md). Optional local Q4. The CLI and Python interfaces also handle [multiple inputs](#classify-several-inputs-together). No Q8 weights, video, multiple images per input or text generation. |
@@ -162,7 +164,7 @@ export CUDACXX="$CUDAToolkit_ROOT/bin/nvcc"
 
 **Upgrading from a previous version** requires the sync and rebuild below in a clean shell, then a fresh inference process. Leave old build records and shared libraries in the original directory. Both linking and execution use the `libcudart.so.12` supplied by the locked Torch dependency. Keep Toolkit libraries off `LD_LIBRARY_PATH` and remove overrides that preload another Runtime. The CUDA ceiling shown by the driver is separate from the selected Toolkit version.
 
-Run from the Torifuda root. The initial sync needs dependency access. Check the JSON from `doctor` for `build_errors` (tools) and `runtime_errors` (CPU, Torch, GPU and Runtime). Check free space on the model volume separately.
+Run from the Torifuda root. The initial sync needs dependency access. Check the JSON from `doctor` for `build_errors` (tools) and `runtime_errors` (CPU, Torch, GPU and Runtime). Check free space on the model volume separately. Install unpacked dependencies. Adding a compressed wheel directly to the Python search path can leave the file open after a version lookup.
 
 ```bash
 uv sync --locked --python 3.12
@@ -277,8 +279,21 @@ Each startup compares revision, resolved path, device, inode, size and timestamp
 
 The default is BF16. Q4 saves space and reduces transfers. Quantization can change probabilities, rankings and answers. Check it with your own labelled examples before use. Run the build and the BF16 verification above, including the code review and consent step. Use the same locked CUDA environment, the GPU on its own, and a **new** directory outside the source and the Git tree. Its parent must exist. Allow another 65,847,590,097 bytes plus filesystem overhead and free space for normal operation. A Q4-only installation still needs substantial CPU memory and the same GPU.
 
+In this development version, pass the existing output parent directory to `doctor --q4-parent`.
+Read `q4_bytes`, `q4_parent_free` and `q4_shortfall` in bytes. If space is short,
+check `storage_errors` and choose another volume. This check does not reserve space or test write access.
+Omit the option when using an existing verified Q4.
+
+One conversion with v0.4.0 took about 407 seconds on an RTX 3060 host with about 93 GiB of RAM.
+The largest observed allocation across temporary and final output files was 61.33 GiB.
+The virtual environment and uv cache together took about 5.04 GiB on the same file system with hard links.
+Startup and performance on 32 and 64 GiB hosts are untested. Q4 alone occupies about 61.33 GiB on disk.
+It need not all reside in RAM, but competing workloads and page cache eviction can slow it down.
+Check `memory_kib.MemAvailable`, swap activity and storage stalls with representative text and photos.
+
 ```bash
 export CLEF2_Q4=/path/to/new-clef2-q4
+uv run --frozen --offline torifuda doctor --q4-parent "$(dirname "$CLEF2_Q4")"
 uv run --frozen --offline python tests/q4_smoke.py
 uv run --frozen --offline torifuda pack-q4 --source "$CLEF2_SRC" --output "$CLEF2_Q4"
 uv run --frozen --offline torifuda verify --format q4 --source "$CLEF2_Q4" --trust-model-code
@@ -403,7 +418,7 @@ separate calls can disagree. Each `choice` can have 2–128 options. You can mix
 fit **together** within 4,096 tokens. These are application limits. The head splits scores by
 the actual option counts. Invalid or oversized requests fail as a whole.
 
-`joint.json` is one input with two questions and one response. Two different photos are two inputs. Send one line per photo or make two HTTP calls. An array in `state` is one structured input.
+`joint.json` is one input with two questions and one response. Two different photos are two inputs. Send one line per photo, make two single HTTP calls or put two entries in an HTTP batch. An array in `state` is one structured input.
 
 ### Read the probabilities
 
@@ -481,7 +496,7 @@ Each successful response contains `model`, `answers` and `usage`. Probabilities 
 | Python `decide_many` | One `decide` dictionary per valid entry | `{"error": code}` at that position |
 | Python `classify_many` | One dictionary per valid entry with an extra `raw` field | `{"error": code}` at that position |
 | CLI `decide` and `batch` | One JSON line with `raw` and optional `id` | `error`, `line` and validated `id` when available |
-| [HTTP](HTTP.md) | One response without `raw` or a separate image token count | Invalid input such as `{}` returns 400 with `{"error":"invalid_request"}` |
+| [Single HTTP](HTTP.md) | One response without `raw` or a separate image token count | Invalid input such as `{}` returns 400 with `{"error":"invalid_request"}` |
 
 Keep PyTorch defaults at float32 on CPU. Open the classifier and call it outside CPU and CUDA autocast. Torifuda checks these settings at startup and before each decision. Exit any outer autocast or device context and restore the defaults before retrying. Do not change process-wide defaults during a call.
 
@@ -521,7 +536,7 @@ uv run --frozen --offline torifuda batch --source "$CLEF2_Q4" --format q4 --batc
 
 `batch` waits for `--batch-size` lines or EOF. This example reaches EOF with three inputs and four questions, so it returns three lines in input order. For an immediate reply after each line, use `decide`. A program driving the CLI should drain stdout and stderr concurrently and close stdin after the final line.
 
-- Send one JSON object per line. Each line has the same limits, optional `id`, inline `images` and successful `raw` output as `decide`. Match responses by position even if IDs repeat. HTTP continues to take one input per request. An array in `state` is one input.
+- Send one JSON object per line. Each line has the same limits, optional `id`, inline `images` and successful `raw` output as `decide`. Match responses by position even if IDs repeat. Single HTTP decisions take one input per request. An array in `state` is one input.
 - An invalid line counts toward the group size. Its response contains `error`, a one-based `line` and the `id` when available and valid. Processing continues.
 
 **Check the received stream.** Parse only complete, LF-terminated JSON lines. Match each position to the input, including errors and the final partial group. Check the count and exit status together. Expect 0 for all successes or 2 for a completed stream with input errors. A missing, extra or truncated line, an inconsistent status or an abnormal exit requires investigation.

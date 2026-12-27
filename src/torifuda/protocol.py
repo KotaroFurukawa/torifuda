@@ -184,7 +184,8 @@ def _preflight(request):
             raise Invalid("image_too_large")
 
 
-def read_image(uri):
+def read_image(uri, *, measure_only=False):
+    """Check an image. For batch admission, return byte and pixel counts before RGB decoding."""
     fmt, start = _image_header(uri)
     try:
         data = base64.b64decode(uri[start:], validate=True)
@@ -200,6 +201,9 @@ def read_image(uri):
                     raise Invalid("invalid_image")
                 if image.width * image.height > PIXELS or max(image.size) > 200 * min(image.size):
                     raise Invalid("image_dimensions")
+                pixels = image.width * image.height
+                if measure_only:
+                    return len(data), pixels
                 image.verify()
             with Image.open(io.BytesIO(data), formats=[fmt]) as image:
                 return ImageOps.exif_transpose(image).convert("RGB")

@@ -231,8 +231,12 @@ def destination(root, output):
     if target.is_relative_to(root) or target.exists() or target.is_symlink() or not target.parent.is_dir():
         raise SetupError("Use a new directory outside the BF16 source")
     receipt(target)
-    if shutil.disk_usage(target.parent).free < TOTAL:
-        raise SetupError("Insufficient free space for Q4 conversion")
+    free = shutil.disk_usage(target.parent).free
+    if free < TOTAL:
+        raise SetupError(
+            f"Insufficient free space for Q4 conversion: {free} bytes available, "
+            f"{TOTAL} bytes required plus filesystem overhead. Choose another output parent"
+        )
     return target
 
 

@@ -26,6 +26,7 @@ from .protocol import (
     PIXELS,
     Invalid,
     parse,
+    read_image,
     validate,
 )
 
@@ -40,14 +41,22 @@ CONNECTIONS = 8
 READ_PATHS = ("/health", "/v1/models", "/props", "/metrics")
 DECIDE = "/v1/systemone"
 COUNT = "/v1/systemone/count_tokens"
+BATCH = "/v1/systemone/batch"
+POST_PATHS = (DECIDE, COUNT, BATCH)
+MAX_BATCH = 8
 
 
 class CountRequest(NamedTuple):
     body: bytes
 
 
-def systemone(model, data, *, count=False):
-    request = parse(data)
+class BatchRequest(NamedTuple):
+    body: bytes
+
+
+def _normalize(request):
+    if not isinstance(request, dict):
+        raise Invalid("invalid_request")
     name = request.get("model", MODEL)
     if name not in ALIASES:
         raise Invalid("invalid_model")
@@ -57,15 +66,60 @@ def systemone(model, data, *, count=False):
             raise Invalid("invalid_images")
         request["images"] = request.pop("files")
     validate(request)
-    if count:
-        return {"model": name, "usage": model.count_tokens(request)}
-    answer = model.decide(request)
+    return name
+
+
+def _response(name, answer):
     usage = answer["usage"]
     return {
         "model": name,
         "answers": answer["answers"],
         "usage": {key: usage[key] for key in ("input_tokens", "output_tokens")},
     }
+
+
+def systemone(model, data, *, count=False):
+    request = parse(data)
+    name = _normalize(request)
+    if count:
+        return {"model": name, "usage": model.count_tokens(request)}
+    return _response(name, model.decide(request))
+
+
+def batch(model, data):
+    envelope = parse(data)
+    requests = envelope.get("requests")
+    if (
+        envelope.keys() != {"requests"}
+        or not isinstance(requests, list)
+        or not 1 <= len(requests) <= MAX_BATCH
+    ):
+        raise Invalid("invalid_batch")
+
+    results = [None] * len(requests)
+    valid = []
+    positions = []
+    total_bytes = total_pixels = 0
+    for index, request in enumerate(requests):
+        try:
+            name = _normalize(request)
+            for uri in request.get("images", []):
+                size, pixels = read_image(uri, measure_only=True)
+                total_bytes += size
+                total_pixels += pixels
+        except Invalid as exc:
+            results[index] = {"error": str(exc)}
+            continue
+        if total_bytes > IMAGE_LIMIT or total_pixels > PIXELS:
+            raise Invalid("batch_images_too_large")
+        valid.append(request)
+        positions.append((index, name))
+
+    if valid:
+        # The classifier partitions by encoded length and owns serial fallback.
+        for (index, name), item in zip(positions, model.decide_many(valid), strict=True):
+            results[index] = {"error": item["error"]} if "error" in item else _response(name, item)
+    return {"results": results}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -79,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
         if code == 501:  # BaseHTTPRequestHandler has no handler for this method.
             if not self.local_request():
                 return
-            if self.path not in (*READ_PATHS, DECIDE, COUNT):
+            if self.path not in (*READ_PATHS, *POST_PATHS):
                 return self.reply(404, {"error": "unknown_path"})
             code = 405
         self.reply(code, {"error": "invalid_http"})
@@ -141,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.local_request():
             return
-        if self.path in (DECIDE, COUNT):
+        if self.path in POST_PATHS:
             return self.reply(405, {"error": "invalid_http"})
         if self.path not in READ_PATHS:
             return self.reply(404, {"error": "unknown_path"})
@@ -158,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path in READ_PATHS:
             return self.reply(405, {"error": "invalid_http"})
-        if self.path not in (DECIDE, COUNT):
+        if self.path not in POST_PATHS:
             return self.reply(404, {"error": "unknown_path"})
         if len(headers.get_all("Content-Type", [])) != 1 or headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected_json"})
@@ -178,8 +232,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(408, {"error": "upload_timeout"})
         if len(data) != size:
             return self.reply(400, {"error": "incomplete_body"})
-        # Keep token counting on the same owner and within the same FIFO limits.
-        self.reply(*self.server.submit(CountRequest(data) if self.path == COUNT else data))
+        # All operations use the same owner, FIFO and deadline.
+        if self.path == COUNT:
+            data = CountRequest(data)
+        elif self.path == BATCH:
+            data = BatchRequest(data)
+        self.reply(*self.server.submit(data))
 
 
 BUSY = (503, {"error": "unavailable"})
@@ -202,6 +260,7 @@ class Server(ThreadingMixIn, HTTPServer):
         self.properties = None
         self.running = self.succeeded = self.errors = 0
         self.seconds = 0.0
+        self.batch_completed = self.batch_failed = 0
         super().__init__((HOST, port), Handler, bind_and_activate=False)
 
     def describe(self, path):
@@ -234,6 +293,8 @@ class Server(ThreadingMixIn, HTTPServer):
                 ("waiting", "gauge", len(self.pending)),
                 ("completed_total", "counter", self.succeeded),
                 ("failed_total", "counter", self.errors),
+                ("batch_items_completed_total", "counter", self.batch_completed),
+                ("batch_items_failed_total", "counter", self.batch_failed),
                 ("duration_seconds_sum", "counter", self.seconds),
                 ("duration_seconds_count", "counter", self.succeeded + self.errors),
             )
@@ -343,6 +404,8 @@ class Server(ThreadingMixIn, HTTPServer):
                 try:
                     if isinstance(data, CountRequest):
                         response = 200, systemone(model, data.body, count=True)
+                    elif isinstance(data, BatchRequest):
+                        response = 200, batch(model, data.body)
                     else:
                         response = 200, systemone(model, data)
                     ok = True
@@ -359,6 +422,12 @@ class Server(ThreadingMixIn, HTTPServer):
                         self.succeeded += int(ok)
                         self.errors += int(not ok)
                         self.seconds += perf_counter() - started
+                        if ok and isinstance(data, BatchRequest):
+                            items = response[1]["results"]
+                            failed = sum("error" in item for item in items)
+                            self.batch_completed += len(items) - failed
+                            self.batch_failed += failed
+                            del items
                     del data, job
                 reply.set_result(TIMED_OUT if monotonic() >= deadline else response)
                 del reply, response
@@ -395,6 +464,7 @@ class Server(ThreadingMixIn, HTTPServer):
             "max_image_bytes": IMAGE_LIMIT,
             "max_pixels": PIXELS,
             "max_body_bytes": LINE_LIMIT,
+            "max_batch_size": MAX_BATCH,
             "queue_capacity": WAITING,
             "max_connections": CONNECTIONS,
             "upload_seconds": IO_SECONDS,

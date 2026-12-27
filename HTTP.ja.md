@@ -6,7 +6,7 @@ CPU を指定するには起動時に `--cpu-isa avx2` または `--cpu-isa avx5
 
 [構築と検証](README.ja.md)を済ませ、専用 GPU で 1 プロセスだけ起動します。
 
-v0.3.0 または v0.2.0 からは[移行手順](README.ja.md#v030-または-v020-からの移行)に従って再構築・再検証し、同じ重みを使えます。判定の応答形式は変わりません。1 要求につき 1 入力、最大 64 問です。複数入力には CLI または Python を使います。
+v0.3.0 または v0.2.0 からは[移行手順](README.ja.md#v030-または-v020-からの移行)に従って再構築・再検証し、同じ重みを使えます。判定の応答形式は変わりません。単独判定は 1 入力、最大 64 問です。開発版の複数入力は[明示バッチ](#明示的な-http-バッチ)を参照してください。
 
 ```bash
 uv run --frozen --offline torifuda serve --source "$CLEF2_SRC" --port 8000
@@ -57,11 +57,11 @@ curl --noproxy '*' -fsS -H 'Content-Type: application/json' \
 
 既知の経路でメソッドが違う場合は 405 と `Allow`（上記は `GET`、判定とトークン確認は `POST`）を返します。未知の経路は 404 です。
 
-GET は判定の順番を待ちません。接続枠は共通です。停止中や接続上限では 503 または切断になり得ます。集計の単位は 1 プロセスです。`torifuda_running` と `torifuda_waiting` は実行中と待機中の件数。`torifuda_completed_total` と `torifuda_failed_total` は処理を開始した判定・トークン確認の成功と失敗、`torifuda_duration_seconds_sum` と `torifuda_duration_seconds_count` は処理時間の合計秒と件数です。待ち時間、開始前の拒否、応答の送信成否は含みません。開始後に切断や 504 があっても、完了時に処理結果を数えます。
+GET は判定の順番を待ちません。接続枠は共通です。停止中や接続上限では 503 または切断になり得ます。集計の単位は 1 プロセスです。`torifuda_running` と `torifuda_waiting` は実行中と待機中の件数。`torifuda_completed_total` と `torifuda_failed_total` は処理を開始した単独判定・バッチ・トークン確認の成功と失敗、`torifuda_duration_seconds_sum` と `torifuda_duration_seconds_count` は処理時間の合計秒と件数です。待ち時間、開始前の拒否、応答の送信成否は含みません。開始後に切断や 504 があっても、完了時に処理結果を数えます。
 
-`POST /v1/systemone/count_tokens` は判定と同じ JSON、待ち行列、期限、符号化、画像処理を使い、推論を省きます。`model` と `usage` を返し、`input_tokens` は総数、`image_tokens` は内数です。どちらの POST も画像込みで 4,096 トークンまで受け付け、超過時は 400 `too_many_tokens`。次の判定枠の予約や入力の再利用はありません。
+`POST /v1/systemone/count_tokens` は判定と同じ JSON、待ち行列、期限、符号化、画像処理を使い、推論を省きます。`model` と `usage` を返し、`input_tokens` は総数、`image_tokens` は内数です。単独判定と計数は画像込みで 4,096 トークンまで受け付け、超過時は 400 `too_many_tokens`。次の判定枠の予約や入力の再利用はありません。
 
-両 POST で `images` の別名に `files` を使えます。両方の指定は空配列でも 400 `invalid_images`。PNG または JPEG のデータ URL を最大 1 件に限ります。音声、multipart、HTTP 一括処理は対象外です。
+各入力で `images` の別名に `files` を使えます。両方の指定は空配列でも `invalid_images` です。単独判定と計数では 400、バッチではその入力のエラーになります。PNG または JPEG のデータ URL を最大 1 件に限ります。音声と multipart は対象外です。
 
 ## 互換範囲
 
@@ -80,6 +80,44 @@ GET は判定の順番を待ちません。接続枠は共通です。停止中�
 `raw` の指定も拒否します。経路違いは 404、形式違いは 415、本文の 16 MiB 超過は 413 です。
 ブラウザ以外からループバックの Host で Origin を付けずに送ってください。
 認証・TLS・アクセスログはありません。信頼できるホストだけで使い、ポート転送はしないでください。
+
+## 明示的な HTTP バッチ
+
+開発版限定の Torifuda 独自拡張です。公開 v0.4.0 と既存 SDK では単独の経路を使います。起動後に `GET /props` の `max_batch_size` が 8 であることを確認してください。別の端末からプロジェクト直下で次の例を実行すると、文章と画像を別々に判定し、同じ順序で返します。
+
+```bash
+uv run --frozen --offline python - <<'PY'
+import base64, http.client, json
+from pathlib import Path
+
+text = json.loads(Path("example.json").read_bytes())
+text.pop("id", None)
+photo = json.loads(Path("color.json").read_bytes())
+photo["images"] = ["data:image/png;base64," + base64.b64encode(Path("examples/red.png").read_bytes()).decode()]
+body = json.dumps({"requests": [text, photo]}).encode()
+conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=135)
+try:
+    conn.request("POST", "/v1/systemone/batch", body, {"Content-Type": "application/json"})
+    reply = conn.getresponse()
+    data = reply.read()
+    if reply.status != 200:
+        raise RuntimeError(reply.status)
+    results = json.loads(data)["results"]
+    if len(results) != 2:
+        raise RuntimeError("Incomplete batch response")
+    for i, item in enumerate(results):
+        print(i, item.get("error") or item["answers"])
+finally:
+    conn.close()
+PY
+```
+
+- `POST /v1/systemone/batch` は `{"requests":[…]}` だけを受け付けます。配列は 1〜8 件で、各要素は単独判定と同じ JSON です。設問 1〜64、画像 0〜1 枚、画像込みで各 4,096 トークンまで。複数の入力を一つの文脈に連結しません。
+- 応答は `{"results":[…]}` です。各位置に単独判定と同じ結果または `{"error":"too_many_tokens"}` などのエラーを返します。4,097 トークンの入力だけを拒否できます。全件が入力エラーでも配列を返せる場合は 200 です。JSON 不正、どの階層でも重複したキー、外側の形式不正、0 件や 9 件以上は要求全体が 400 です。200 なら全項目を確認し、入力エラーは該当分だけ直して送り直します。
+- 本文は全体で 16 MiB までです。超過は 413。各入力の形式と画像ヘッダーの検査を通った画像は Base64 復号後の合計で 10 MiB、元画像の合計で 2,400 万画素までです。個別の上限を超えた画像はその入力のエラーです。合計の超過は推論前に全体を 400 `batch_images_too_large` で拒否します。圧縮、転送形式、Host と Origin の制限は単独と同じです。
+- 標準 Q4 は有効な入力を順に合計 4,096 トークン以内の組に分け、可能なら Expert の転送を共有します。BF16 や共有領域不足時は逐次処理します。推論中の障害で逐次再試行はしません。
+- 接続は単独判定や計数と合わせて最大 8 本です。本文の送信は 10 秒まで、待機は共通で 4 枠、受付後の期限は 120 秒です。本文受信後のキュー登録順に処理します。バッチは 1 枠を使い、開始したバッチの途中に他の要求は入りません。後続の待ちを抑えるには幅を下げます。自動一括化はありません。期限切れで未開始なら取り消します。切断だけでは待機中の要求も取り消せません。切断や 504 でも開始済みの処理は続きます。自動再送を避け、結果不明なら重複の可能性を考慮してください。
+- `/metrics` では配列を作れたバッチを成功 1 要求として数えます。バッチ内の成功数と入力エラー数は `torifuda_batch_items_completed_total` と `torifuda_batch_items_failed_total` です。要求全体の失敗では項目数を加算しません。
 
 ## 回答の種類
 
@@ -176,7 +214,7 @@ console.log(reply.answers.team.choice, reply.usage.input_tokens);
 
 TypeSafe は zstd が使えると既定で 1,024 バイト以上の本文を圧縮し、長文や画像が 400 になります。構造化した指示や null の候補説明も 400 です。TypeSafe と JavaScript は対象エラーで最大 2 回再送します。TypeSafe は再送判断に 30 秒の経過時間も使います。模擬試験では時間切れ後に同じ判定が 2 回走りました。重複を避けるには上の例のように再送を無効にしてください。
 
-`joint.json` は 1 入力に対する 2 問です。別々の入力は 1 件ずつ送ります。配列型の `state` でも応答は 1 件です。返品例の BF16 では CLI の `raw.intent.return` が `0.9961891770362854`、`model.decide()` と HTTP の `answers.intent.probabilities.return` が `0.9962` です。HTTP に送る前に CLI 用の `id` を外してください。
+`joint.json` は 1 入力に対する 2 問です。SDK からは別々の入力を 1 件ずつ送ります。配列型の `state` でも応答は 1 件です。返品例の BF16 では CLI の `raw.intent.return` が `0.9961891770362854`、`model.decide()` と HTTP の `answers.intent.probabilities.return` が `0.9962` です。HTTP に送る前に CLI 用の `id` を外してください。
 
 ### Go 接続確認
 
@@ -193,7 +231,7 @@ Go 1.27.5 とローカルの模擬分類器で、両 SDK の構造化した `sta
 
 Torch を読み込む前にループバックのポートを確保し、モデルの準備と任意の `--warm` による先読みを
 終えてから待ち受けます。標準エラーの JSON に `ready` が出るまで待ってください。`--port 0` では
-その行にあるポートを使います。同じスレッドで 1 個のモデルを開き、1 件ずつ判定し、閉じます。
+その行にあるポートを使います。同じスレッドで 1 個のモデルを開き、1 要求ずつ処理し、閉じます。
 
 `ready` は 1 回だけ出力し、`gpu` と `expert_cache` は起動時点の状態を示します。
 増設指定時もキャッシュ変更の追加通知は廃止しました。判定の応答にはキャッシュ状態を含めません。
