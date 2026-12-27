@@ -4,15 +4,15 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 [English](README.md) · 日本語
 
-**[v0.3.0 からの変更点](CHANGELOG.ja.md)**　混合処理に BF16 入力用の関数を追加し、内部ネイティブ API を 4 に更新しました。API 3 のビルドは再利用できません。判定プロセスを終了し、このソースから両ライブラリを再構築してから起動してください。重みの再変換は不要です。
+**[v0.4.0 からの変更点](CHANGELOG.ja.md)**　ローカル HTTP で最大 8 件をまとめて判定し、Q4 変換前に空き容量を調べられます。このソースから両ライブラリを再構築してください。ネイティブ API 4、重み形式、モデルの固定版は同じです。
 
 単独判定の Q4 では、長文でも Expert の重み準備に 4 スレッドを使います。BF16 は従来どおり、768 token 以下で 4、それを超えると 6 です。これは重み準備の設定で、プロセス全体のスレッド数の上限ではありません。OpenMP の待機設定は変更しません。
 
 CPU の使用量を抑えたい場合、GNU OpenMP を使う専用プロセスで、起動コマンドの先頭に `GOMP_SPINCOUNT=5000` を付けて比較できます。RTX 3060 と Xeon Silver 4108 で標準 Q4 の重みが温まった状態では、文章・画像を単独 HTTP で 600 件判定した 1 比較で合計 CPU 時間が約 28% 減りました（3,223.08 → 2,322.80 秒、合計応答時間 797.504 → 797.452 秒、p95 は 2.358 → 2.364 秒）。他の CPU、BF16、バッチでは別途測定してください。他の OpenMP 処理にも影響し、入力によって待ち時間が増えます。元に戻すには指定を外して再起動します。
 
-**v0.4.0（Pre-release）** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
+**v0.5.0 Pre-release** 文章または構造化データと設問を渡すと、選択肢と確率、段階の期待値、真の確率を設問の種類に応じて返します。静止画を 1 枚添えられます。名前の由来は、読み上げられた内容に合う札を取るかるたです。まず返品の例を試し、次に同じ設問で画像だけを替えてみてください。
 
-すでに揃った入力には [CLI・Python の複数入力](#複数の入力をまとめて判定する)を使えます。RTX 3060 12 GiB では標準 Q4 で 4 件から試し、最初の応答を急ぐ場合は単独で判定します。単独 HTTP は 1 入力に複数の設問を指定できます。この開発版では [HTTP バッチ](HTTP.ja.md#明示的な-http-バッチ)でも 1〜8 入力を扱えます。
+すでに揃った入力には [CLI・Python の複数入力](#複数の入力をまとめて判定する)を使えます。RTX 3060 12 GiB では標準 Q4 で 4 件から試し、最初の応答を急ぐ場合は単独で判定します。単独 HTTP は 1 入力に複数の設問を指定できます。[HTTP バッチ](HTTP.ja.md#明示的な-http-バッチ)でも 1〜8 入力を扱えます。
 
 計算能力 8.9 は試験対応です。RTX 4090 1 枚で既存の `86-real` ビルドと独立 Q4 を使い、開発版 `3546455` で `large-base` の逐次処理と `large-recent` の短文 76 枠での転送共有、長文後の共有復帰を確認しました。増設時の延べ 80 判定・丸め前の 190 確率が同じ GPU の標準単独と一致しました。4090 での新規ビルド・変換・BF16 と他の 8.9 機は未確認です。4090 の性能や異なる GPU 間の判定一致は保証しません。
 
@@ -38,14 +38,14 @@ uv python find 3.12
 nvidia-smi --query-gpu=index,name,compute_cap,memory.free --format=csv
 ```
 
-Ubuntu 22.04 の標準 CMake は 3.22 系です。3.24 以上の `cmake` を `PATH` で優先し、Python 3.12 がなければ `uv python install 3.12` で別に用意してください。OS の Python を変更する必要はありません。試験環境は Ubuntu 24.04 系、独自ビルドの Linux 7.4.0-rc2、glibc 2.39 でした。Ubuntu 22.04 で一連の手順を実測していません。
+Ubuntu 22.04 の標準 CMake は 3.22 系です。3.24 以上の `cmake` を `PATH` で優先し、Python 3.12 がなければ `uv python install 3.12` で別に用意してください。OS の Python を変更する必要はありません。v0.5.0 の試験環境は Ubuntu 24.04 系、Linux 6.8.0-163-generic、glibc 2.39 でした。Ubuntu 22.04 で一連の手順を実測していません。
 
-## v0.3.0 または v0.2.0 からの移行
+## v0.4.0・v0.3.0 または v0.2.0 からの移行
 
 重みと手元の変更を保管してください。モデルの固定版と変換形式は同じです。
 既存の BF16 原本も独立 Q4 も再変換せず使えます。Q4 だけでも起動できます。
 
-1. 旧プロセスを停止し、GPU の解放を確認します。別の場所に 0.4.0 の[ソースを準備](#ソースの準備)し、
+1. 旧プロセスを停止し、GPU の解放を確認します。別の場所に 0.5.0 の[ソースを準備](#ソースの準備)し、
    [構築手順](#torifuda-を構築する)に従って `uv sync --locked`、`doctor`、取得方法に合う
    `build`、`doctor --runtime-only` を実行します。
 2. 既存のディレクトリを `CLEF2_SRC` または `CLEF2_Q4` に指定します。`joint_schema_model.py` を
@@ -69,7 +69,7 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_Q4" --format q4 --tru
 明示起動する [127.0.0.1 限定の HTTP サーバー](HTTP.ja.md)、選択式 Q4 を追加しました。
 CPU は自動選択が既定です。複数問は設問順でも結果が変わり得るため、実際の組合せで閾値を確認してください。
 
-1. 旧プロセスを停止します。原本と手元の変更を保管し、下の手順で別の場所に 0.4.0 を用意します。
+1. 旧プロセスを停止します。原本と手元の変更を保管し、下の手順で別の場所に 0.5.0 を用意します。
 2. `uv sync --locked` と `doctor` を実行し、取得方法に合わせてネイティブライブラリを再構築します。
    初版の `build/native.json` と共有ライブラリは引き継げません。
 3. `doctor --runtime-only` を確認し、信頼する同じ原本に対して下記の `verify` を再実行します。
@@ -79,6 +79,8 @@ CPU は自動選択が既定です。複数問は設問順でも結果が変わ�
    モデル準備より先に失敗する場合があります。`ready` が来る前の終了も処理してください。
 
 ## 過去の開発版での確認範囲
+
+RTX 3060 で候補 `4eb8748` の標準 Q4 を予熱し、OpenMP の待機設定は既定のまま、同じ HTTP サーバーで 14,404 秒連続運転しました。849 周で文章と画像の 16,131 入力の判定が確率を含めて参照値と一致しました。毎周 1 回のトークン確認も行いました。短文の応答時間の中央値は単独で 0.49 秒、4,096 トークンの入力を含む 8 件の後続で 7.61 秒でした。固定した負荷での結果で、最悪時の時間や長期のメモリ上限はわかりません。
 
 上記の RTX 3060 で開発版 `49528fa` を使い、固定入力の HTTP 連続運転を BF16 で 8 時間、
 Q4 で 2 時間行いました。Q4 の匿名メモリ使用量は最初と最後の各 10 周の中央値で約 0.99 MiB 増え、
@@ -92,7 +94,7 @@ HTTP での[運用 API とトークン数確認](HTTP.ja.md#運用-api)の例も
 
 ## ソースの準備
 
-次のどちらかを選びます。Torifuda 0.4.0 と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
+次のどちらかを選びます。Torifuda 0.5.0 と固定した Strata を取得済みなら、Torifuda のディレクトリに移動して[構築手順](#torifuda-を構築する)へ進んでください。
 
 ### `torifuda.tar` を使う場合
 
@@ -103,10 +105,10 @@ HTTP での[運用 API とトークン数確認](HTTP.ja.md#運用-api)の例も
   set -euo pipefail
   printf '%s  torifuda.tar\n' "${TORIFUDA_SHA256:?}" | sha256sum -c -
   test "$(git get-tar-commit-id < torifuda.tar)" = "${TORIFUDA_COMMIT:?}"
-  test ! -e torifuda-0.4.0 && test ! -L torifuda-0.4.0 || exit 1
+  test ! -e torifuda-0.5.0 && test ! -L torifuda-0.5.0 || exit 1
   mkdir Strata
   tar -xkf torifuda.tar
-  pin=$(cat torifuda-0.4.0/STRATA_REVISION)
+  pin=$(cat torifuda-0.5.0/STRATA_REVISION)
   test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
   git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
   git -C Strata checkout --detach "$pin"
@@ -119,7 +121,7 @@ HTTP での[運用 API とトークン数確認](HTTP.ja.md#運用-api)の例も
 )
 ```
 
-`Torifuda + Strata OK` が出たら `cd ./torifuda-0.4.0` で **`torifuda-0.4.0/`** に移動し、[構築](#torifuda-を構築する)へ進みます。
+`Torifuda + Strata OK` が出たら `cd ./torifuda-0.5.0` で **`torifuda-0.5.0/`** に移動し、[構築](#torifuda-を構築する)へ進みます。
 
 ### Git から取得する場合
 
@@ -222,7 +224,7 @@ uv run --frozen --offline torifuda decide --cpu-isa avx2 --source "$CLEF2_SRC" -
 (
   set -euo pipefail
   uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
-  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.4.0/STRATA_REVISION)
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.5.0/STRATA_REVISION)
 )
 ```
 
@@ -277,14 +279,14 @@ uv run --frozen --offline torifuda verify --source "$CLEF2_SRC" --trust-model-co
 
 既定は BF16 です。Q4 にすると保存量と転送量が減ります。量子化で確率・順位・回答が変わる場合があります。使う前に、用途に合わせた正答付きの例で評価してください。上のビルドと BF16 原本の検証、コードの確認と同意を済ませ、同じ CUDA 環境で GPU を専用に使います。出力先は原本と Git 作業ツリーの外で親ディレクトリがある**未作成のパス**にします。追加で 65,847,590,097 バイトに加え、ファイルシステムの管理領域や通常動作用の空きが必要です。変換後も大容量の CPU メモリと同じ GPU が必要です。
 
-この開発版の `doctor --q4-parent` には変換先の既存の親ディレクトリを指定します。
+`doctor --q4-parent` には変換先の既存の親ディレクトリを指定します。
 `q4_bytes`、`q4_parent_free`、`q4_shortfall` はバイト単位です。容量不足なら
 `storage_errors` を確認し、別の保存先を選びます。エラーがなく不足 0 でも、59 ファイルの論理サイズ合計（65,847,590,097 バイト）が下限です。割当ブロック、ディレクトリ、メタデータ、検証記録、他の書込みの分も余裕を取ります。この診断も `pack-q4` の開始時の確認も空きを予約せず、書込み権限や完了を保証しません。空文字は無効です。現在のディレクトリなら `.` を使います。
 既存の検証済み Q4 を使う場合はこの引数を省きます。
 
 RTX 3060 と約 93 GiB の RAM で NVMe に出力した例では、公開 v0.4.0 による変換 1 回は約 407 秒でした。
 一時出力と完成品を合わせたファイルの割当量は観測上最大 61.33 GiB でした。
-仮想環境と uv キャッシュを同じファイルシステムに置いた例では、両方合わせて約 5.04 GiB を使いました（ハードリンクの重複を除いた割当量）。別々にコピーすると増える場合があります。
+仮想環境と uv キャッシュを同じファイルシステムに置いた例では、両方合わせて約 5.03 GiB を使いました（ハードリンクの重複を除いた割当量 5,406,203,904 バイト）。別々にコピーすると増える場合があります。
 32 GiB・64 GiB 機での性能と起動は未確認です。Q4 だけでも全重みは約 61.33 GiB あります。
 全量を RAM に置く必要はありませんが、他の作業やページキャッシュの入れ替わりで遅くなる可能性があります。
 実運用に近い文章と画像で、`memory_kib.MemAvailable`、スワップと読み込み待ちを確認してください。

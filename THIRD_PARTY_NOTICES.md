@@ -1,4 +1,4 @@
-# Third-party notices for Torifuda 0.4.0
+# Third-party notices for Torifuda 0.5.0
 
 KotaroFurukawa licenses Torifuda's original code, documentation and examples
 under the [MIT License](LICENSE). The distribution also contains the Qwen4

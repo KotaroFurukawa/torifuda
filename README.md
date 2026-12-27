@@ -4,15 +4,15 @@ Torifuda — An unofficial local classifier for Cloudflare Clef-2, built with St
 
 English · [日本語](README.ja.md)
 
-**[Changes since v0.3.0](CHANGELOG.md)**  The mixer now accepts BF16 input through a new function in native API 4. Stop the classifier, rebuild both libraries from this source and restart. Builds from API 3 are incompatible. You can reuse your existing model files.
+**[Changes since v0.4.0](CHANGELOG.md)**  Submit up to eight inputs together over local HTTP or check available space before converting to Q4. Rebuild both libraries from this source. Native API 4, the weight formats and the model revision are unchanged.
 
 Single-input Q4 inference uses four threads to stage expert weights at all input lengths. BF16 keeps four threads up to 768 tokens and six for longer inputs. Other work can use additional threads. Torifuda leaves the OpenMP waiting policy unchanged.
 
 To reduce CPU use with GNU OpenMP, try prefixing the launch command of a dedicated process with `GOMP_SPINCOUNT=5000`. On an RTX 3060 and Xeon Silver 4108 with warm standard Q4 weights, total CPU time fell by about 28% in one comparison of 600 single HTTP calls with text and images (3,223.08 to 2,322.80 CPU seconds, total response time 797.504 to 797.452 s, p95 2.358 to 2.364 s). Measure again for other CPUs, BF16 or batches. The setting affects other OpenMP work in the process and can increase latency for individual inputs. Remove the prefix and restart to revert.
 
-**v0.4.0 (Pre-release)** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
+**v0.5.0 Pre-release** Supply text or structured data, one or more questions and optionally one still image. Depending on the question, Torifuda returns a choice with probabilities, an expected score or the probability of true. The name comes from the cards players pick in karuta. Try the return request below, then change the photo without changing the question.
 
-For inputs you already have, try [CLI or Python batches](#classify-several-inputs-together). On the RTX 3060 12 GiB, start with standard Q4 and four inputs. Use a single decision when the first reply matters most. Single HTTP requests take one input with one or more questions. This development version also supports [explicit HTTP batches](HTTP.md#explicit-http-batches) of 1–8 inputs.
+For inputs you already have, try [CLI or Python batches](#classify-several-inputs-together). On the RTX 3060 12 GiB, start with standard Q4 and four inputs. Use a single decision when the first reply matters most. Single HTTP requests take one input with one or more questions. Use [explicit HTTP batches](HTTP.md#explicit-http-batches) for 1–8 inputs.
 
 Torifuda accepts compute capability 8.9 experimentally. On one RTX 4090 with an existing `86-real` build and standalone Q4, development revision `3546455` ran `large-base` sequentially and shared transfers with 76 short slots in `large-recent`, including after a long input. All 80 decisions and 190 unrounded probabilities matched single decisions with the standard cache on that card. Fresh builds, conversion and BF16 on the 4090 remain untested, as do other 8.9 devices. These tests do not establish 4090 performance or identical answers across GPUs.
 
@@ -38,15 +38,15 @@ uv python find 3.12
 nvidia-smi --query-gpu=index,name,compute_cap,memory.free --format=csv
 ```
 
-Ubuntu 22.04 ships CMake 3.22.x. Put CMake 3.24 or later first on `PATH`. If Python 3.12 is missing, use `uv python install 3.12` and leave the system Python in place. The test host ran Ubuntu 24.04 with a custom Linux 7.4.0-rc2 kernel and glibc 2.39. We have not run the full procedure on Ubuntu 22.04.
+Ubuntu 22.04 ships CMake 3.22.x. Put CMake 3.24 or later first on `PATH`. If Python 3.12 is missing, use `uv python install 3.12` and leave the system Python in place. The v0.5.0 test host ran Ubuntu 24.04 with Linux 6.8.0-163-generic and glibc 2.39. We have not run the full procedure on Ubuntu 22.04.
 
-## Upgrade from v0.3.0 or v0.2.0
+## Upgrade from v0.4.0, v0.3.0 or v0.2.0
 
 Keep your weights and local edits. The model revision and pack format are unchanged.
 You can reuse either the original BF16 directory or the standalone Q4 pack without converting it again.
 
 1. Stop the old process and check that it released the GPU. Prepare [the source](#get-the-source)
-   for 0.4.0 in a new directory. Follow [the build steps](#build-torifuda) for your source layout,
+   for 0.5.0 in a new directory. Follow [the build steps](#build-torifuda) for your source layout,
    including `uv sync --locked`, `doctor`, `build` and `doctor --runtime-only`.
 2. Set `CLEF2_SRC` or `CLEF2_Q4` to the existing directory. Review `joint_schema_model.py`.
    If you trust it, run just the verification line for each format you use.
@@ -70,7 +70,7 @@ joint questions, `score`, `noul`, an explicitly started [HTTP server on 127.0.0.
 and Q4 weights. CPU selection defaults to automatic. Check thresholds on real combinations
 of questions because even their order can change an answer.
 
-1. Stop the old process. Keep your weights and local changes. Get 0.4.0 in a separate directory as shown below.
+1. Stop the old process. Keep your weights and local changes. Get 0.5.0 in a separate directory as shown below.
 2. Run `uv sync --locked` and `doctor`, then rebuild the native libraries for your source layout.
    The original `build/native.json` and shared libraries are incompatible.
 3. Check `doctor --runtime-only` and repeat the `verify` step below on the same trusted files.
@@ -80,6 +80,8 @@ of questions because even their order can change an answer.
    before model setup. Handle exit before `ready`.
 
 ## Earlier development tests
+
+On the RTX 3060, candidate `4eb8748` ran one warm standard Q4 HTTP server for 14,404 seconds with default OpenMP waiting. Across 849 cycles, all 16,131 text and image decisions matched the reference responses, including probabilities. Each cycle also included a token count. Median latency for a short request was 0.49 s alone and 7.61 s behind an eight-input batch containing a 4,096-token input. The workload was fixed. This test does not establish a worst case or long-term memory bound.
 
 On the RTX 3060 above, development build `49528fa` served a fixed HTTP sequence for eight
 hours in BF16 and two hours in Q4. Median idle anonymous memory in Q4 increased by about
@@ -94,7 +96,7 @@ See the [HTTP guide](HTTP.md#direct-connection-tests) for direct BF16 and standa
 
 ## Get the source
 
-Choose one route. If you already have Torifuda 0.4.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
+Choose one route. If you already have Torifuda 0.5.0 and the pinned Strata source, enter the Torifuda directory and go straight to [Build Torifuda](#build-torifuda).
 
 ### From `torifuda.tar`
 
@@ -105,10 +107,10 @@ Start in an empty directory with only the distributor’s `torifuda.tar`. In Bas
   set -euo pipefail
   printf '%s  torifuda.tar\n' "${TORIFUDA_SHA256:?}" | sha256sum -c -
   test "$(git get-tar-commit-id < torifuda.tar)" = "${TORIFUDA_COMMIT:?}"
-  test ! -e torifuda-0.4.0 && test ! -L torifuda-0.4.0 || exit 1
+  test ! -e torifuda-0.5.0 && test ! -L torifuda-0.5.0 || exit 1
   mkdir Strata
   tar -xkf torifuda.tar
-  pin=$(cat torifuda-0.4.0/STRATA_REVISION)
+  pin=$(cat torifuda-0.5.0/STRATA_REVISION)
   test "$pin" = 7db50583baa0cb355bcb156cd51651260c771546 || { echo 'Wrong Strata pin' >&2; exit 1; }
   git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
   git -C Strata checkout --detach "$pin"
@@ -121,7 +123,7 @@ Start in an empty directory with only the distributor’s `torifuda.tar`. In Bas
 )
 ```
 
-After `Torifuda + Strata OK`, run `cd ./torifuda-0.4.0` to enter **`torifuda-0.4.0/`** and continue to [Build Torifuda](#build-torifuda).
+After `Torifuda + Strata OK`, run `cd ./torifuda-0.5.0` to enter **`torifuda-0.5.0/`** and continue to [Build Torifuda](#build-torifuda).
 
 ### From Git
 
@@ -224,7 +226,7 @@ Run this in a synced Torifuda clone with a new output path. The helper packages 
 (
   set -euo pipefail
   uv run --frozen --offline python -m torifuda.archive ../torifuda.tar
-  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.4.0/STRATA_REVISION)
+  git rev-parse HEAD:third_party/strata | cmp - <(tar -xOf ../torifuda.tar torifuda-0.5.0/STRATA_REVISION)
 )
 ```
 
@@ -279,14 +281,14 @@ Each startup compares revision, resolved path, device, inode, size and timestamp
 
 The default is BF16. Q4 saves space and reduces transfers. Quantization can change probabilities, rankings and answers. Check it with your own labelled examples before use. Run the build and the BF16 verification above, including the code review and consent step. Use the same locked CUDA environment, the GPU on its own, and a **new** directory outside the source and the Git tree. Its parent must exist. Allow another 65,847,590,097 bytes plus filesystem overhead and free space for normal operation. A Q4-only installation still needs substantial CPU memory and the same GPU.
 
-In this development version, pass the existing output parent directory to `doctor --q4-parent`.
+Pass the existing output parent directory to `doctor --q4-parent`.
 Read `q4_bytes`, `q4_parent_free` and `q4_shortfall` in bytes. If space is short,
 check `storage_errors` and choose another volume. Even with no storage errors, zero shortfall only covers the logical size of 59 files (65,847,590,097 bytes). Leave extra space for allocation blocks, directories, metadata, verification records and concurrent writes. Neither this check nor the initial check in `pack-q4` reserves space or guarantees write access or completion. An empty path is invalid. Use `.` for the current directory.
 Omit the option when using an existing verified Q4.
 
 One conversion with v0.4.0 took about 407 seconds on an RTX 3060 host with about 93 GiB of RAM and NVMe output.
 The largest observed allocation across temporary and final output files was 61.33 GiB.
-The virtual environment and uv cache together took about 5.04 GiB on the same file system, counting each hard-linked file once. Separate copies may need more space.
+The virtual environment and uv cache together took about 5.03 GiB (5,406,203,904 bytes) on the same file system, counting each hard-linked file once. Separate copies may need more space.
 Startup and performance on 32 and 64 GiB hosts are untested. Q4 alone occupies about 61.33 GiB on disk.
 It need not all reside in RAM, but competing workloads and page cache eviction can slow it down.
 Check `memory_kib.MemAvailable`, swap activity and storage stalls with representative text and photos.

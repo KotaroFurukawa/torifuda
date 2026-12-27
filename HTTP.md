@@ -1,12 +1,12 @@
 # Local SystemOne API
 
-**Torifuda v0.4.0 (Pre-release)** listens only on 127.0.0.1. It defaults to BF16 and automatic CPU selection.
+**Torifuda v0.5.0 Pre-release** listens only on 127.0.0.1. It defaults to BF16 and automatic CPU selection.
 For a verified Q4 pack replace `--source "$CLEF2_SRC"` below with `--format q4 --source "$CLEF2_Q4"`.
 To choose a CPU path add `--cpu-isa avx2` or `--cpu-isa avx512` at startup. For Q4, choose an [expert cache](README.md#expert-cache-at-startup) at startup with `--expert-cache`. Restart to change these settings. HTTP requests cannot override them.
 
 After the [build and verification](README.md), start one process on a dedicated GPU.
 
-v0.3.0 and v0.2.0 users can [reuse verified weights](README.md#upgrade-from-v030-or-v020) after rebuilding and repeating verification. The decision response format is unchanged. A single decision takes one input with up to 64 questions. See [explicit HTTP batches](#explicit-http-batches) for the development extension.
+v0.4.0, v0.3.0 and v0.2.0 users can [reuse verified weights](README.md#upgrade-from-v040-v030-or-v020) after rebuilding and repeating verification. The decision response format is unchanged. A single decision takes one input with up to 64 questions. See [explicit HTTP batches](#explicit-http-batches) for multiple inputs.
 
 ```bash
 uv run --frozen --offline torifuda serve --source "$CLEF2_SRC" --port 8000
@@ -58,7 +58,7 @@ There is no authentication, TLS or access log. Use only on a trusted host and ne
 
 ## Local operations
 
-New in v0.4.0. The server also releases the upload timer reference after each request. All share the decision endpoint's 127.0.0.1, Host and Origin restrictions. The server starts listening after loading and any warm-up. Wait for `ready` on stderr.
+Available since v0.4.0. The server also releases the upload timer reference after each request. All share the decision endpoint's 127.0.0.1, Host and Origin restrictions. The server starts listening after loading and any warm-up. Wait for `ready` on stderr.
 
 ```bash
 curl --noproxy '*' -fsS http://127.0.0.1:8000/health
@@ -83,7 +83,7 @@ Each input accepts `files` as an alias for `images`. Sending both, even as empty
 
 ## Explicit HTTP batches
 
-This Torifuda extension is available on the development branch. Use the single-input route with the published v0.4.0 or existing SDKs. Check that `GET /props` reports `max_batch_size` of 8. With the server running, try this from the project root in another terminal. It classifies text and an image independently and returns them in order.
+Torifuda v0.5.0 adds this extension. Use the single-input route with the published v0.4.0 or existing SDKs. Check that `GET /props` reports `max_batch_size` of 8. With the server running, try this from the project root in another terminal. It classifies text and an image independently and returns them in order.
 
 ```bash
 uv run --frozen --offline python - <<'PY'
