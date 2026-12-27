@@ -113,6 +113,17 @@ class PackTests(unittest.TestCase):
         with self.assertRaises(SetupError):
             q.pinned_files(self.output)
 
+    def test_conversion_lower_bound(self):
+        with patch.object(q.shutil, "disk_usage") as disk:
+            disk.return_value = Mock(free=q.TOTAL - 1)
+            with self.assertRaises(SetupError) as failure:
+                q.destination(self.source, self.output)
+            for field in (str(q.TOTAL - 1), str(q.TOTAL), "filesystem overhead"):
+                self.assertIn(field, str(failure.exception))
+            for free in (q.TOTAL, q.TOTAL + 1):
+                disk.return_value = Mock(free=free)
+                self.assertEqual(q.destination(self.source, self.output), self.output)
+
     def test_refuse_overlap_no_space_or_existing(self):
         link = self.output.parent / "link"
         link.symlink_to(self.source, target_is_directory=True)

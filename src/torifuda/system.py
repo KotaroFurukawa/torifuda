@@ -224,7 +224,11 @@ def doctor(*, runtime_only=False, cpu_isa="auto", q4_parent=None):
             report["q4_parent_free"] = free
             report["q4_shortfall"] = max(0, packing.TOTAL - free)
             if free < packing.TOTAL:
-                storage.append("Insufficient space for Q4. Choose another output parent or reuse verified Q4")
+                storage.append(
+                    f"Insufficient space for Q4: {free} bytes available, "
+                    f"{packing.TOTAL} bytes required plus filesystem overhead. "
+                    "Choose another output parent or reuse verified Q4"
+                )
         except OSError:
             storage.append("Specify an accessible existing directory for --q4-parent")
     report["storage_errors"] = storage

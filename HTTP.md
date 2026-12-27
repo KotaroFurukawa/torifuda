@@ -73,7 +73,7 @@ curl --noproxy '*' -fsS -H 'Content-Type: application/json' \
 | `/props` | Package version (null if unavailable), precision, CPU ISA, startup cache configuration, input and connection limits, and timeouts. |
 | `/metrics` | Prometheus text format. No request bodies, file paths or per-user data. |
 
-A wrong method on a known route returns 405 with `Allow` (`GET` above, `POST` for decisions and token counts). Unknown routes return 404.
+A wrong method on a known route returns 405 with `Allow` (`GET` above, `POST` for single decisions, batches and token counts). Unknown routes return 404.
 
 GET requests skip the decision queue but share the connection limit. At that limit or during shutdown, expect a possible 503 or disconnect. Metrics cover one process. `torifuda_running` and `torifuda_waiting` report active and queued jobs. `torifuda_completed_total` and `torifuda_failed_total` count successes and failures of started single decisions, batches and token checks. `torifuda_duration_seconds_sum` and `torifuda_duration_seconds_count` give total execution seconds and sample count. They exclude queue time, rejections before execution and response delivery. Work already started counts when it finishes, even after a disconnect or 504.
 
@@ -113,11 +113,31 @@ PY
 ```
 
 - Send only `{"requests":[…]}` to `POST /v1/systemone/batch`. Supply 1–8 single-decision objects, each with 1–64 questions, at most one image and up to 4,096 tokens including the image. Inputs have separate contexts.
-- The response is `{"results":[…]}`. Each position holds a single-decision result or an error such as `{"error":"too_many_tokens"}` for a 4,097-token item. HTTP 200 can include errors at every position. Invalid JSON, duplicate keys at any level, a malformed envelope or an empty or oversized list cause HTTP 400 for the whole request. On 200, check every item and resubmit only corrected inputs.
-- The entire body must fit in 16 MiB or the server returns 413. Images that pass input structure and header checks together must fit in 10 MiB after Base64 decoding and 24 million original pixels. An image over its individual limit fails that item. Exceeding either total rejects the batch before inference with 400 `batch_images_too_large`. The same Host, Origin, encoding and transfer rules apply.
-- Standard Q4 groups valid inputs in order up to 4,096 tokens per group and shares expert transfers when possible. BF16 or insufficient sharing space gives serial execution. An inference failure never triggers a serial retry.
-- All routes share eight connections. Single decisions, counts and batches share four queue slots, a ten-second upload limit and a deadline of 120 seconds from admission. Order follows queue admission after upload. Each batch occupies one FIFO job. A running batch holds the owner until completion. Use smaller batches to reduce delays for other callers. Separate requests are never automatically combined. Expiry cancels queued work. Disconnecting alone leaves queued work eligible to run. A disconnect or 504 can leave started work running. Disable automatic retries to avoid duplicate work.
-- In `/metrics`, a completed result list counts as one successful job. The counters `torifuda_batch_items_completed_total` and `torifuda_batch_items_failed_total` count successful and invalid batch items. Whole-request failures add no item counts.
+
+### Check the response before retrying
+
+| HTTP | Result and next step |
+|---|---|
+| 200 | Check the length and every position of `{"results":[…]}`. Each holds a single result or an error such as `{"error":"too_many_tokens"}` for a 4,097-token input. Even all items can fail. Fix and resubmit only failed inputs. |
+| 400 | Fix the whole request. Malformed JSON gives `invalid_json`, duplicate keys at any depth give `duplicate_key`, a non-object root gives `invalid_request`, and an object with extra keys, a missing or invalid array or a count outside 1–8 gives `invalid_batch`. For `batch_images_too_large`, split the images across requests. |
+| 413 | Reduce the body. The 16 MiB limit includes JSON and Base64 and applies before checking image totals. |
+| 503 | Check readiness and available queue space before sending more work. |
+| 504 | `decision_timeout` returns no results, even for finished items. See below before resubmitting. |
+| 500 | A fatal processing error stops the server. Check the process and GPU before restarting. |
+
+The same Host, Origin, encoding and transfer rules apply. An image over an individual limit fails its item. Among inputs passing structural and image header checks, the totals must fit in 10 MiB after Base64 decoding and 24 million original pixels. Count even images that later fail full decoding or whose text later fails token checks. Either excess rejects the entire request before inference. For example, two otherwise valid images just over 5 MiB each can exceed the total inside a 16 MiB body.
+
+### Choose a size and timeout
+
+**Eight inputs of 4,096 tokens each is an admission limit. Completion within 120 seconds is not guaranteed.** All routes share eight connections. Upload within ten seconds. One batch uses one of four waiting slots shared with single decisions and counts. The 120 seconds start at queue admission after upload and include FIFO waiting and the whole job. Separate calls never merge. Even a short request behind a batch must wait for the entire batch.
+
+Start with one or two inputs for long text, BF16, cold weights or a shared server. Try four for ready short inputs. Compare eight only when the extra wait is acceptable. In one warm standard Q4 test on an RTX 3060 (ten trials per size with mixed text and images), median response time for a short decision went from about 0.49 s alone to 1.64, 2.77 and 4.63 s behind batches of two, four and eight. These are workload examples. Worst-case times are unknown.
+
+Expiry cancels queued work. Disconnecting alone leaves it eligible to run. Once started, the whole batch runs through a timeout, disconnect or shutdown. A client can time out first. Allow for upload and response delivery (the example uses 135 s), disable automatic retries and treat missing results as unknown. If duplicate work is acceptable, check the server load and retry in smaller groups.
+
+Standard Q4 groups valid inputs in order up to 4,096 tokens per group and shares expert transfers when possible. With `large-recent`, sharing also requires each input to fit in 768 tokens and all 76 short slots. BF16, `large-base` and groups without enough space run serially. Inference failures never trigger a serial retry.
+
+In `/metrics`, a completed result list counts as one successful job. The counters `torifuda_batch_items_completed_total` and `torifuda_batch_items_failed_total` count successful and invalid items. Whole-request failures add no item counts. Duration mixes single decisions, batches and counts with one sample per started job on completion. Compare averages only for similar workloads.
 
 ## Answer types
 
@@ -235,7 +255,7 @@ With Go 1.27.5 and a mock classifier on loopback, both SDKs sent structured `sta
 
 Torifuda reserves the loopback port before loading Torch and starts listening after model
 setup and any `--warm` prefetch. Wait for the JSON `ready` line on stderr. With `--port 0`,
-use the port in that line. One thread loads the model, runs one decision at a time and closes it.
+use the port in that line. One thread loads the model, runs one request at a time and closes it.
 
 The server sends `ready` once. Its `gpu` and `expert_cache` fields describe startup. The server
 no longer writes cache changes to stderr, even with a large profile. Decision responses omit cache

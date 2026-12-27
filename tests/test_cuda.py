@@ -1,13 +1,16 @@
 """Model-free CUDA selection, link evidence and loader checks."""
 
+import io
+import json
 import os
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from torifuda import cuda, system
+from torifuda import cli, cuda, system
 from torifuda.system import SetupError
 
 
@@ -94,6 +97,7 @@ class CudaTests(unittest.TestCase):
             info = system.doctor(runtime_only=True)
             self.assertEqual(info["errors"], [])
             self.assertEqual(info["q4_bytes"], TOTAL)
+            self.assertEqual(info["min_free_vram"], 11 * 2**30)
             self.assertNotIn("q4_parent_free", info)
             for free in (TOTAL - 1, TOTAL, TOTAL + 1):
                 disk.side_effect = [SimpleNamespace(free=1), SimpleNamespace(free=free)]
@@ -104,12 +108,43 @@ class CudaTests(unittest.TestCase):
                 self.assertEqual(bool(info["errors"]), free < TOTAL)
                 self.assertEqual(info["storage_errors"], info["errors"])
                 self.assertFalse(info["runtime_errors"])
+                if free < TOTAL:
+                    self.assertIn(str(free), info["storage_errors"][0])
+                    self.assertIn(str(TOTAL), info["storage_errors"][0])
+                    self.assertIn("filesystem overhead", info["storage_errors"][0])
             disk.side_effect = None
             for path in (self.path, self.root / "missing"):
                 info = system.doctor(runtime_only=True, q4_parent=path)
                 self.assertIn("--q4-parent", info["storage_errors"][0])
                 self.assertNotIn("q4_shortfall", info)
                 self.assertFalse(info["runtime_errors"])
+
+    def test_doctor_q4_cli(self):
+        from torifuda.packing import TOTAL
+
+        args = ["doctor", "--runtime-only", "--q4-parent"]
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_code:
+            cli.main([*args, ""])
+        self.assertEqual(exit_code.exception.code, 2)
+        self.assertIn("--q4-parent", err.getvalue())
+        with (
+            patch.object(system, "version", return_value="test"),
+            patch.object(system, "check_cpu", return_value="avx2"),
+            patch.object(system, "check_gpu", return_value={}),
+            patch.object(cuda, "load_torch"),
+            patch("torifuda.build.load", return_value=(None, SimpleNamespace(cpu_isa="avx2", built_isa=[]))),
+            patch.object(system.shutil, "disk_usage") as disk,
+        ):
+            for path, free, status in ((str(self.root), TOTAL - 1, 1), (".", TOTAL, 0)):
+                disk.return_value = SimpleNamespace(free=free)
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main([*args, path]), status)
+                disk.assert_called_with(Path(path))
+                info = json.loads(out.getvalue())
+                self.assertEqual(info["q4_parent_free"], free)
+                self.assertEqual(info["q4_shortfall"], TOTAL - free)
+                self.assertEqual(bool(info["storage_errors"]), bool(status))
+                self.assertEqual(info["min_free_vram"], system.MIN_FREE)
 
     def test_doctor_isolation(self):
         with (

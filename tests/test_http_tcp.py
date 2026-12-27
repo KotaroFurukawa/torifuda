@@ -1,5 +1,6 @@
 """Loopback regressions. Each test controls its own child and fake classifier."""
 
+import base64
 import errno
 import json
 import os
@@ -13,6 +14,7 @@ import unittest
 from collections import OrderedDict
 from contextlib import contextmanager
 from http.client import HTTPResponse
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -84,6 +86,7 @@ def child(mode, port, cache):
 
     def infer(request, status, shared):
         response = predict(request)
+        response["usage"]["input_tokens"] = int(request["state"].split("-")[-1]) or 769
         return response, response.pop("raw")
 
     @contextmanager
@@ -96,6 +99,13 @@ def child(mode, port, cache):
             if cache:
                 assert expert_cache == cache
                 with classifier(cache, infer) as model:
+                    count = model.count_tokens
+
+                    def observed_count(request):
+                        event("count")
+                        return count(request)
+
+                    model.count_tokens = observed_count
                     yield model
                 return
             yield SimpleNamespace(
@@ -464,6 +474,85 @@ class LoopbackTests(unittest.TestCase):
             self.expect("start 5")
             self.expect("done 5")
             self.proc.terminate()
+
+    def test_batch_image_total_is_one_failed_job(self):
+        data = (Path(__file__).resolve().parents[1] / "examples/red.png").read_bytes()
+        data = data.ljust(http.IMAGE_LIMIT // 2 + 1, b"x")
+        uri = "data:image/png;base64," + base64.b64encode(data).decode()
+        row = json.loads(sample(images=[uri], state="private-1"))
+        body = json.dumps({"requests": [row, row]}).encode()
+        self.assertLess(len(body), http.LINE_LIMIT)
+        with self.running("stop"):
+            sock = self.post(body, path=http.BATCH)
+            self.expect("queued")
+            self.response(sock, 400, "batch_images_too_large")
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_failed_total"], 1)
+            self.assertEqual(metrics["torifuda_duration_seconds_count"], 1)
+            for name in ("completed_total", "batch_items_completed_total", "batch_items_failed_total"):
+                self.assertEqual(metrics["torifuda_" + name], 0)
+            self.response(self.queue(2), 200)
+            self.expect("start 2")
+            self.expect("done 2")
+            self.proc.terminate()
+
+    def test_timeout_after_first_item_discards_all_results(self):
+        with self.running("timeout"):
+            sock = self.batch(1, 0, 2)
+            for event in ("queued", "start 1", "done 1", "start 0"):
+                self.expect(event)
+            self.response(sock, 504, "decision_timeout")
+            self.assertEqual(self.get("/metrics")["torifuda_running"], 1)
+            self.release()
+            for event in ("done 0", "start 2", "done 2"):
+                self.expect(event)
+            self.response(self.queue(3), 200)
+            self.expect("start 3")
+            self.expect("done 3")
+            metrics = self.get("/metrics")
+            self.assertEqual(metrics["torifuda_completed_total"], 2)
+            self.assertEqual(metrics["torifuda_batch_items_completed_total"], 3)
+            self.proc.terminate()
+
+    def test_mixed_fifo_through_classifier(self):
+        for cache in ("standard", "large-base", "large-recent"):
+            with self.subTest(cache=cache), self.running("stop", cache=cache):
+                first = self.queue(0)
+                self.expect("start 0")
+                count = self.post(sample(state="private-42"), path=http.COUNT)
+                self.expect("queued")
+                batch = self.batch(768, None, 769, 768, 31)
+                self.expect("queued")
+                last = self.queue(17)
+                self.release()
+                self.expect("done 0")
+                self.expect("count")
+                for n in (768, 769, 768, 31, 17):
+                    self.expect(f"start {n}")
+                    self.expect(f"done {n}")
+                self.response(first, 200)
+                with HTTPResponse(count) as reply:
+                    reply.begin()
+                    self.assertEqual(reply.status, 200)
+                    self.assertEqual(
+                        json.loads(reply.read())["usage"], {"input_tokens": 42, "image_tokens": 0}
+                    )
+                with HTTPResponse(batch) as reply:
+                    reply.begin()
+                    self.assertEqual(reply.status, 200)
+                    results = json.loads(reply.read())["results"]
+                    self.assertEqual(results[1], {"error": "invalid_request"})
+                    self.assertEqual(
+                        [item["usage"]["input_tokens"] for item in results if "error" not in item],
+                        [768, 769, 768, 31],
+                    )
+                    self.assertEqual(len(results), 5)
+                self.response(last, 200)
+                metrics = self.get("/metrics")
+                self.assertEqual(metrics["torifuda_completed_total"], 4)
+                self.assertEqual(metrics["torifuda_batch_items_completed_total"], 4)
+                self.assertEqual(metrics["torifuda_batch_items_failed_total"], 1)
+                self.proc.terminate()
 
     def test_batch_failure_stops_without_retry(self):
         with self.running("failure"):

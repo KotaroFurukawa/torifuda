@@ -1,6 +1,7 @@
 """The local batch extension keeps one SystemOne result per position."""
 
 import base64
+import io
 import json
 import unittest
 from pathlib import Path
@@ -30,8 +31,10 @@ class BatchTests(unittest.TestCase):
             results = http.batch(self.model, body([request()] * size))["results"]
             self.assertEqual(results, [http.systemone(Mock(decide=decide), sample())] * size)
         self.model.reset_mock()
-        for data in (b"[]", b"{}", b'{"requests":[{}],"id":1}', body({}), body([]), body([request()] * 9)):
-            with self.assertRaises(Invalid):
+        with self.assertRaisesRegex(Invalid, "^invalid_request$"):
+            http.batch(self.model, b"[]")
+        for data in (b"{}", b'{"requests":[{}],"id":1}', body({}), body([]), body([request()] * 9)):
+            with self.assertRaisesRegex(Invalid, "^invalid_batch$"):
                 http.batch(self.model, data)
         with self.assertRaisesRegex(Invalid, "duplicate_key"):
             http.batch(self.model, b'{"requests":[{"state":0,"state":1}]}')
@@ -121,3 +124,49 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(all(image.fp is None for image in opened))
         self.model.decide_many.assert_not_called()
         self.assertEqual(len(http.batch(self.model, data)["results"]), 2)
+
+    def test_individual_image_rejections_and_late_decode(self):
+        from PIL import Image
+
+        def uri(data):
+            return "data:image/png;base64," + base64.b64encode(data).decode()
+
+        def pixels(width, height):
+            stream = io.BytesIO()
+            with Image.new("1", (width, height)) as im:
+                im.save(stream, "PNG")
+            return uri(stream.getvalue())
+
+        def classify(rows):
+            for row in rows:
+                try:
+                    with http.read_image(row["images"][0]):
+                        yield decide(row)
+                except Invalid as exc:
+                    yield {"error": str(exc)}
+
+        self.model.decide_many.side_effect = classify
+        data = (Path(__file__).resolve().parents[1] / "examples/red.png").read_bytes()
+        good = uri(data)
+        truncated = uri(data[:-20])
+        self.assertEqual(http.read_image(truncated, measure_only=True)[0], len(data) - 20)
+        for image, code, valid in (
+            (uri(data.ljust(http.IMAGE_LIMIT + 1, b"x")), "image_too_large", good),
+            (pixels(6000, 4001), "image_dimensions", pixels(6000, 4000)),
+            (pixels(201, 1), "image_dimensions", uri(data.ljust(http.IMAGE_LIMIT, b"x"))),
+            (truncated, "invalid_image", good),
+        ):
+            payload = body([request(images=[image]), request(files=[valid])])
+            self.assertLess(len(payload), http.LINE_LIMIT)
+            bad, ok = http.batch(self.model, payload)["results"]
+            self.assertEqual(bad, {"error": code})
+            self.assertIn("answers", ok)
+            self.assertEqual(len(self.model.decide_many.call_args.args[0]), 2 if image == truncated else 1)
+        # A header that passes still counts even if the pixels would fail to decode.
+        self.model.reset_mock()
+        with (
+            patch.object(http, "IMAGE_LIMIT", len(data)),
+            self.assertRaisesRegex(Invalid, "batch_images_too_large"),
+        ):
+            http.batch(self.model, body([request(images=[truncated]), request(images=[good])]))
+        self.model.decide_many.assert_not_called()

@@ -184,6 +184,12 @@ def run(args):
         return decisions(model, [row], sys.stdout)
 
 
+def q4_directory(value):
+    if not value:
+        raise argparse.ArgumentTypeError("expected a nonempty directory path")
+    return Path(value)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="torifuda", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -192,7 +198,7 @@ def main(argv=None):
         "--runtime-only", action="store_true", help="check the built libraries without build tools"
     )
     inspect.add_argument(
-        "--q4-parent", type=Path, help="check available space in an existing Q4 output parent"
+        "--q4-parent", type=q4_directory, help="compare free space with the Q4 file size lower bound"
     )
     build = commands.add_parser("build", help="build the native libraries", allow_abbrev=False)
     build.add_argument("--strata-source", type=Path, help="clean Strata Git root at the pinned revision")

@@ -333,6 +333,51 @@ class HTTPTests(unittest.TestCase):
                     self.assertEqual(self.send(stream=stream), timeout)
             submit.assert_not_called()
 
+    def test_completed_and_timed_out_jobs_release_image_and_body(self):
+        import base64
+        from pathlib import Path
+
+        class Body(bytearray):
+            pass
+
+        class ImageURL(str):
+            pass
+
+        refs = []
+        server = self.server
+        parse = http.parse
+
+        def observe(data):
+            envelope = parse(data)
+            images = envelope["requests"][0]["images"]
+            images[0] = ImageURL(images[0])
+            refs.append(weakref.ref(images[0]))
+            return envelope
+
+        class Model:
+            def decide_many(self, rows):
+                server.stopping = True
+                return [decide(row) for row in rows]
+
+        raw = (Path(__file__).resolve().parents[1] / "examples/red.png").read_bytes()
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode()
+        for finish, expected in ((1, 200), (121, 504)):
+            refs.clear()
+            server.stopping = False
+            reply = Future()
+            data = Body(b'{"requests":[' + sample(images=[uri]) + b"]}")
+            refs.append(weakref.ref(data))
+            server.pending[reply] = http.BatchRequest(data), 120
+            del data
+            with (
+                patch.object(http, "parse", observe),
+                patch.object(http, "monotonic", side_effect=[0, finish]),
+            ):
+                server.dispatch(Model())
+            self.assertEqual(reply.result()[0], expected)
+            self.assertEqual(len(refs), 2)
+            self.assertTrue(all(ref() is None for ref in refs))
+
     def test_expired_slots_are_reusable(self):
         self.assertEqual((http.WAIT_SECONDS, http.WAITING, http.CONNECTIONS), (120, 4, 8))
         with patch.object(http, "WAIT_SECONDS", 0):
